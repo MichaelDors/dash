@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="/frame.css" />
   <link rel="stylesheet" href="/sports-wide.css" />
   <link rel="stylesheet" href="/workspace.css" />
+  <link rel="stylesheet" href="/cast.css" />
 </head>
 
 <body>
@@ -467,6 +468,12 @@ export const set = mutation({
     <script src="/workspace-apps.js" defer></script>
     <script src="/workspace.js" defer></script>
     <script src="/wide.js?v=2.0.3" defer></script>
+  <section id="castOverlay" hidden aria-label="Shared screen">
+    <video id="castVideo" autoplay muted playsinline></video>
+    <button id="castPlay" type="button" hidden>Show shared screen</button>
+    <button id="castDismiss" type="button">Disconnect</button>
+  </section>
+  <script src="/cast.js" defer></script>
 </body>
 
 </html>

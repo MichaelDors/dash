@@ -1,0 +1,20 @@
+const assert = require('node:assert/strict');
+const { WorkspaceState } = require('./web/workspace-state.js');
+const game = (id, league) => ({id, league, status:'live', status_text:'Q2 · 4:00', away:{id:13}, home:{id:2}});
+const snapshot = (league, games = [], loading = false) => ({apps:{sports:{league, games, loading,
+  config:{league,auto_preview:true}, live_followed_games:games}}});
+const model = new WorkspaceState();
+model.update(snapshot('mlb'),0);
+model.update(snapshot('mlb',[game(1,'mlb')]),1);
+assert.equal(model.session('sports').data.league,'mlb');
+model.update(snapshot('nba',[],true),2);
+assert.equal(model.session('sports'),undefined,'Switching leagues must clear the old activity during loading');
+assert.equal(model.mode,'home');
+model.update(snapshot('nba',[game(401000001,'nba')]),3);
+assert.equal(model.session('sports').league,'nba');
+assert.equal(model.session('sports').data.status_text,'Q2 · 4:00');
+assert.equal(model.panes[0].appId,'sports');
+const offline=snapshot('nba',[]); offline.apps.sports.stale=true;
+model.update(offline,4);
+assert.equal(model.session('sports').gameId,401000001,'Same-league outages retain the last activity');
+console.log('NBA workspace league switching and offline retention passed.');

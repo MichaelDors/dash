@@ -6,6 +6,7 @@
   <title>Dash Control Surface</title>
   <link rel="icon" href="/logo.png" type="image/png" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/cast.css" />
 </head>
 <body>
   <div class="ambient ambient-a"></div>
@@ -41,6 +42,13 @@
       </article>
     </section>
 
+    <section class="cast-controls" aria-labelledby="castHeading">
+      <h2 id="castHeading">Share to display</h2>
+      <p>Show your screen or a window on the touch display until you stop sharing.</p>
+      <button id="castStart" class="accent" type="button">Share screen</button>
+      <button id="castStop" type="button" hidden>Stop sharing</button>
+      <p id="castStatus" role="status" aria-live="polite">Ready to share.</p>
+    </section>
     <section class="controls">
       <button data-action="previous">Previous</button>
       <button data-action="next">Next</button>
@@ -149,5 +157,6 @@
   </main>
 
   <script src="/app.js"></script>
+  <script src="/cast.js" defer></script>
 </body>
 </html>

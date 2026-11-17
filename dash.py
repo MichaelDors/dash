@@ -31,6 +31,9 @@ APP_SCRIPT = REPO_DIR / "dash_app.py"
 
 # Files to sync from GitHub (relative paths). Missing files are created.
 REPO_FILES = [
+    "screen_cast.py",
+    "web/cast.js",
+    "web/cast.css",
     "dash.py",
     "dash_app.py",
     "sports.py",

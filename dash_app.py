@@ -60,7 +60,7 @@ def _ensure_sports_assets() -> None:
     branch = os.getenv("GITHUB_BRANCH", "main").strip()
     if not repo:
         return
-    for filename in ("sports.py", "web/sports-wide.js", "web/sports-wide.css",
+    for filename in ("screen_cast.py", "web/cast.js", "web/cast.css", "sports.py", "web/sports-wide.js", "web/sports-wide.css",
                      "web/value-motion.js", "web/workspace-state.js", "web/workspace-apps.js", "web/workspace-music.js", "web/workspace.js", "web/workspace.css"):
         if not (root / filename).is_file():
             ok, _error = dash_launcher.sync_file(repo, branch, filename)
@@ -3882,13 +3882,21 @@ def _render_oled_widget_html(state: Dict[str, Any]) -> str:
     return '<section class="widget-time"><div class="time-main">?</div></section>'
 
 
+from screen_cast import ScreenCast, CastError
+
+
 class DashRequestHandler(BaseHTTPRequestHandler):
     controller: DashboardController
     static_root: Path
+    screen_cast = ScreenCast()
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/cast":
+            self._send_json(self.screen_cast.status())
+            return
 
         if path in {"/", "/index.html"}:
             self._serve_file("index.html", "text/html; charset=utf-8")
@@ -4049,6 +4057,25 @@ class DashRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+
+        if parsed.path == "/api/cast":
+            origin = self.headers.get("Origin")
+            if origin and urlparse(origin).netloc != self.headers.get("Host"):
+                self._send_json({"error": "Origin not allowed"}, status=HTTPStatus.FORBIDDEN)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 131072:
+                    raise CastError("Invalid screen-sharing request size.")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise CastError("Expected a JSON object.")
+                self._send_json(self.screen_cast.action(body))
+            except CastError as exc:
+                self._send_json({"error": str(exc)}, status=exc.status)
+            except (ValueError, UnicodeError):
+                self._send_json({"error": "Invalid JSON request."}, status=HTTPStatus.BAD_REQUEST)
+            return
 
         if parsed.path == "/api/sports/config":
             origin = self.headers.get("Origin")

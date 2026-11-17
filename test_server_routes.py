@@ -110,6 +110,61 @@ class TestDashRequestHandler(unittest.TestCase):
         self.assertIn(b"200 OK", resp)
         self.controller.next_widget.assert_called_once()
 
+    def test_get_api_phone_state(self):
+        self.controller.phone_state.get_state.return_value = {
+            "sleep_focus": True,
+            "is_home": False,
+            "focus_mode": "sleep",
+            "battery_level": 90,
+            "last_updated": "2026-08-25T22:00:00",
+        }
+        self.controller.convex_syncer.get_status.return_value = {
+            "enabled": True,
+            "connected": True,
+            "convex_url": "https://tremendous-tiger-513.convex.cloud",
+        }
+        resp = self._simulate_get("/api/phone/state")
+        self.assertIn(b"200 OK", resp)
+        self.assertIn(b'"sleep_focus": true', resp)
+
+    def test_post_api_phone_state(self):
+        self.controller.phone_state.update_state.return_value = {
+            "sleep_focus": True,
+            "is_home": True,
+        }
+        resp = self._simulate_post("/api/phone/state", b'{"sleep_focus": true, "is_home": true}')
+        self.assertIn(b"200 OK", resp)
+        self.controller.phone_state.update_state.assert_called_with(
+            sleep_focus=True,
+            is_home=True,
+            focus_mode=None,
+            battery_level=None,
+            source="api",
+        )
+        self.controller.motion_manager.sync_power_state.assert_called()
+
+    def test_post_api_phone_sleep(self):
+        self.controller.phone_state.update_state.return_value = {
+            "sleep_focus": True,
+        }
+        resp = self._simulate_post("/api/phone/sleep", b'{"enabled": true}')
+        self.assertIn(b"200 OK", resp)
+        self.controller.phone_state.update_state.assert_called_with(
+            sleep_focus=True,
+            source="api",
+        )
+
+    def test_post_api_phone_presence(self):
+        self.controller.phone_state.update_state.return_value = {
+            "is_home": False,
+        }
+        resp = self._simulate_post("/api/phone/presence", b'{"status": "away"}')
+        self.assertIn(b"200 OK", resp)
+        self.controller.phone_state.update_state.assert_called_with(
+            is_home=False,
+            source="api",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
