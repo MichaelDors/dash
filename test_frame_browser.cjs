@@ -55,7 +55,9 @@ const server = http.createServer(async(req,res) => {
     if(req.method==='POST') {
       let raw='';for await(const chunk of req) raw+=chunk;
       const value=JSON.parse(raw);
-      if(value.photo_preferences) prefs={...prefs,...value.photo_preferences};
+      for (const [id, fields] of Object.entries(value.photo_preferences || {})) {
+        prefs[id] = value.merge_photo_preferences ? { ...prefs[id], ...fields } : fields;
+      }
     }
     return json({cloud_url:'https://fixture.convex.site',token_configured:true,photo_preferences:prefs,rotation_seconds:900});
   }
@@ -267,6 +269,61 @@ async function main() {
       foregroundFixtures.set('/foreground-'+name+'.png',Buffer.from(data,'base64'));
     }
     const depthPhotos=photoSet.slice(0,2).map((photo,i)=>({...photo,foreground:{id:(i?'e':'d').repeat(64),url:'/foreground-'+(i?'portrait':'landscape')+'.png',width:photo.width,height:photo.height}}));
+    // Use native touch input so capture, long-press and compatibility clicks run together.
+    photos = depthPhotos;
+    prefs = { [imageId]: { zoom:150, position_x:50, position_y:50, depth:true, clock:'top-left' }, [secondId]: { zoom:80 } };
+    activatedAt = Date.now();
+    await reloadFrame();
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled:true, maxTouchPoints:5 });
+    const touch = (type, ...points) => cdp.send('Input.dispatchTouchEvent', {
+      type, touchPoints:points.map(([x, y], id) => ({ x, y, id:id + 1 }))
+    });
+    const activeImage = page.locator('.frame-photo.is-active');
+    const cropBar = page.locator('#frameCropBar');
+    const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1, `${actual} should match ${expected}`);
+    await page.locator('#dashboardView > .frame-foreground.is-active').waitFor();
+    const original = await activeImage.boundingBox();
+    await touch('touchStart', [500,330]);
+    await cropBar.waitFor();
+    await touch('touchMove', [540,350]);
+    const dragged = await activeImage.boundingBox();
+    near(dragged.x, original.x + 40);
+    near(dragged.y, original.y + 20);
+    await touch('touchStart', [540,350], [740,350]);
+    await touch('touchMove', [490,360], [790,360]);
+    const enlarged = await activeImage.boundingBox();
+    near(enlarged.width, dragged.width * 1.5);
+    near(enlarged.x, 640 - (640 - dragged.x) * 1.5);
+    near(enlarged.y, 360 - (350 - dragged.y) * 1.5);
+    const cutout = await page.locator('#dashboardView > .frame-foreground.is-active img').boundingBox();
+    for (const key of ['x','y','width','height']) near(cutout[key], enlarged[key]);
+    await touch('touchEnd');
+    // A concurrent Settings edit must survive a crop save from the touchscreen.
+    prefs[imageId].clock = 'bottom-right';
+    await page.locator('#frameCropSave').tap();
+    await cropBar.waitFor({ state:'hidden' });
+    assert.equal(prefs[imageId].zoom, 225);
+    assert.equal(prefs[imageId].clock, 'bottom-right');
+    assert.equal(prefs[imageId].depth, true);
+    assert.deepEqual(prefs[secondId], { zoom:80 });
+    await reloadFrame();
+    const saved = await activeImage.boundingBox();
+    for (const key of ['x','y','width','height']) near(saved[key], enlarged[key]);
+    await touch('touchStart', [400,300]);
+    await cropBar.waitFor();
+    await touch('touchStart', [400,300], [800,300]);
+    await touch('touchMove', [590,300], [610,300]);
+    await touch('touchEnd');
+    await page.locator('#dashboardView .frame-photo-blur.is-active').waitFor();
+    await page.locator('#frameCropCancel').tap();
+    await cropBar.waitFor({ state:'hidden' });
+    const restored = await activeImage.boundingBox();
+    for (const key of ['x','y','width','height']) near(restored[key], saved[key]);
+    assert.equal(prefs[imageId].zoom, 225);
+    await page.touchscreen.tap(550,330);
+    await page.waitForFunction(() => document.querySelector('.frame-photo.is-active').getAttribute('src').includes('portrait'));
+    await cdp.detach();
     // Cutouts may arrive after commit. Refresh in place without resetting a tap's timer.
     photos=photoSet.slice(0,2);prefs={[secondId]:{clock:'top-right',depth:true}};
     activatedAt=Date.now();await reloadFrame();await settle(1500);

@@ -279,7 +279,7 @@
     // Native modal dialogs sit above the privacy cover regardless of z-index.
     if (isSuspended() && picker.open) picker.close();
     blocked = Boolean(bridge.isBlocked?.() || picker.open || document.getElementById('frameAppsDialog')?.open || isSuspended());
-    model.update(latest, performance.now(), { connected, blocked });
+    model.update(latest, performance.now(), { connected, blocked: blocked || window.DashFrame?.isAdjustingPhoto?.() });
     renderLayout(); updateViews(); renderIsland();
     window.DashFrame?.setWorkspace?.({ split: model.mode === 'split', visibleApps: model.panes.map(pane => pane.appId) });
     window.DashFrame?.syncRotationPause();

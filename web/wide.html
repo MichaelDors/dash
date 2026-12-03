@@ -22,7 +22,7 @@
 
 <body>
   <div id="appContainer" class="app-container frame-shell">
-    <main id="dashboardView" class="frame-view" tabindex="0" aria-label="Photo frame. Tap the photo or press Right Arrow for the next photo. Press Enter to show controls.">
+    <main id="dashboardView" class="frame-view" tabindex="0" aria-label="Photo frame. Hold the photo to adjust it. Tap or press Right Arrow for the next photo. Press Enter to show controls.">
       <div class="frame-backdrop" aria-hidden="true">
         <div class="frame-fallback"></div>
         <img id="frameBlurA" class="frame-photo-blur" alt="" />
@@ -37,6 +37,13 @@
       </div>
       <div id="frameForegroundA" class="frame-foreground" aria-hidden="true"><img alt="" draggable="false" /><div class="frame-shade"></div></div>
       <div id="frameForegroundB" class="frame-foreground" aria-hidden="true"><img alt="" draggable="false" /><div class="frame-shade"></div></div>
+      <div id="frameCropBar" class="frame-crop-bar" role="group" aria-label="Adjust photo" hidden>
+        <span id="frameCropStatus" role="status">Drag to move · Pinch to zoom</span>
+        <div class="frame-crop-actions">
+          <button id="frameCropCancel" type="button" class="frame-secondary">Cancel</button>
+          <button id="frameCropSave" type="button" class="frame-primary">Save</button>
+        </div>
+      </div>
       <div id="frameChrome" class="frame-chrome">
         <div class="frame-caption"><span id="frameConnectionStatus" role="status"></span></div>
         <nav class="frame-nav" aria-label="Dashboard controls">

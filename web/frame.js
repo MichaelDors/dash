@@ -63,6 +63,7 @@
     lastMeasuredSize = key;
     activeKey = '';
     scheduleActivityLayout();
+    if (cropEdit) renderLiveCrop(cropEdit.draft);
     selectScheduledPhoto();
     if ($('framePreviewImage')) updatePreview();
   }
@@ -70,6 +71,9 @@
   let frameConfig = {};
   let latestData = {};
   let activePhoto = null;
+  let activeCrop = null;
+  let cropEdit = null;
+  let preferenceRevision = 0;
   let activeKey = '';
   let pendingKey = '';
   let pendingPhotoId = null;
@@ -103,6 +107,7 @@
   const preferences = (photo) => ({ clock: 'auto', ...(collection.photo_preferences[photo?.id] || {}) });
 
   function showControls() {
+    if (cropEdit) return;
     $('dashboardView').classList.add('controls-visible');
     clearTimeout(controlsTimer);
     controlsTimer = setTimeout(() => {
@@ -151,11 +156,14 @@
   async function refreshPhotos() {
     if (fetching) return;
     fetching = true;
+    const revision = preferenceRevision;
     try {
       const response = await fetchWithTimeout('/api/frame/photos', { cache: 'no-store' });
       if (!response.ok) throw new Error('Photo sync is unavailable');
       const data = await response.json();
       if (!Array.isArray(data.photos)) throw new Error('Photo collection is unavailable');
+      // A manifest requested before a save can still contain the previous crop.
+      if (revision !== preferenceRevision) return;
       collection = { ...data, photos: data.photos.filter(p => p && typeof p.id === 'string' && typeof p.url === 'string'), photo_preferences: data.photo_preferences || {}, status: data.status || {} };
       photoConnectionError = '';
       selectScheduledPhoto();
@@ -187,12 +195,13 @@
   }
 
   function syncRotationPause() {
-    if (!collection.photos.length) return;
     const phone = latestData.phone_state;
     const overlayOpen = bridge?.isOverlayOpen?.() === true;
+    if (overlayOpen && cropEdit && !cropEdit.saving) closeCropEditor();
+    if (!collection.photos.length) return;
     // An open overlay can pause immediately; wait for phone state before resuming.
     if (!phone && !overlayOpen) return;
-    const suspended = overlayOpen || phone?.is_home === false || phone?.sleep_focus === true
+    const suspended = Boolean(cropEdit) || overlayOpen || phone?.is_home === false || phone?.sleep_focus === true
       || String(phone?.focus_mode || '').trim().toLowerCase() === 'sleep';
     const valid = manualRotation?.batch === rotationBatchKey()
       && Number.isInteger(manualRotation.index) && manualRotation.index >= 0
@@ -213,7 +222,7 @@
   }
 
   function advancePhoto() {
-    if (collection.photos.length < 2) return;
+    if (cropEdit || collection.photos.length < 2) return;
     const current = collection.photos.findIndex(photo => photo.id === (pendingPhotoId || activePhoto?.id));
     manualRotation = {
       batch: rotationBatchKey(),
@@ -225,7 +234,7 @@
   }
 
   function selectScheduledPhoto() {
-    if (!collection.photos.length) return;
+    if (cropEdit || !collection.photos.length) return;
     syncRotationPause();
     const index = scheduledPhotoIndex();
     let photo = null;
@@ -255,7 +264,6 @@
       const foreground = prefs.depth === true ? await loadForeground(photo, image) : null;
       if (version !== loadVersion) return;
       const resolved = resolvePhotoPreferences(image, prefs);
-      const placement = chooseClockPosition(image, resolved);
       const nextLayer = activeLayer === 'A' ? 'B' : 'A';
       const incoming = $(`framePhoto${nextLayer}`);
       const outgoing = $(`framePhoto${activeLayer}`);
@@ -295,11 +303,10 @@
         void incoming.offsetWidth;
         for (const layer of [incoming, incomingForeground, outgoing, outgoingForeground]) layer.style.transition = '';
       }
-      $('frameClock').dataset.position = placement;
-      scheduleActivityLayout();
-      applyClockAppearance($('frameClock'), clockAppearance(image, resolved, placement));
+      updateFrameClock(image, resolved);
       activeLayer = nextLayer;
       activePhoto = photo;
+      activeCrop = resolved;
       activeKey = imageKey(photo, prefs);
       pendingKey = '';
       pendingPhotoId = null;
@@ -362,19 +369,12 @@
       layer.classList.remove('is-active');
       return;
     }
-    const position = `${prefs.position_x}% ${prefs.position_y}%`;
     const mask = `url(${JSON.stringify(photo.foreground.url)})`;
     layer.style.maskImage = mask;
     layer.style.webkitMaskImage = mask;
-    layer.style.maskPosition = position;
-    layer.style.webkitMaskPosition = position;
-    const pixels = layer.querySelector('img');
+    const pixels = layer.firstElementChild;
     pixels.src = photo.url;
-    applyPhotoGeometry(pixels, foreground, prefs);
-    const geometry = photoGeometry(foreground, prefs, frameSize().width, frameSize().height);
-    const maskSize = `${geometry.width / frameSize().width * 100}% ${geometry.height / frameSize().height * 100}%`;
-    layer.style.maskSize = maskSize;
-    layer.style.webkitMaskSize = maskSize;
+    applyPhotoGeometry(pixels, foreground, prefs, layer);
     // The PNG supplies alpha only: original photo pixels + identical shading
     // avoid a brighter cutout or color seams from background removal.
     layer.classList.add('is-active');
@@ -386,12 +386,17 @@
     return { width, height, x: (viewportWidth - width) * clamp(prefs.position_x) / 100, y: (viewportHeight - height) * clamp(prefs.position_y) / 100 };
   }
 
-  function applyPhotoGeometry(element, image, prefs) {
+  function applyPhotoGeometry(element, image, prefs, maskLayer) {
     if (!image.naturalWidth || !image.naturalHeight) return;
-    const g = photoGeometry(image, prefs, frameSize().width, frameSize().height);
+    const { width, height } = frameSize();
+    const g = photoGeometry(image, prefs, width, height);
+    const imageWidth = `${g.width / width * 100}%`, imageHeight = `${g.height / height * 100}%`;
     Object.assign(element.style, { position: 'absolute', right: 'auto', bottom: 'auto',
-      width: `${g.width / frameSize().width * 100}%`, height: `${g.height / frameSize().height * 100}%`,
-      left: `${g.x / frameSize().width * 100}%`, top: `${g.y / frameSize().height * 100}%` });
+      width: imageWidth, height: imageHeight, left: `${g.x / width * 100}%`, top: `${g.y / height * 100}%` });
+    if (maskLayer) {
+      const size = `${imageWidth} ${imageHeight}`, position = `${prefs.position_x}% ${prefs.position_y}%`;
+      Object.assign(maskLayer.style, { maskSize:size, webkitMaskSize:size, maskPosition:position, webkitMaskPosition:position });
+    }
   }
 
   // Analyze the same composition as the display, including the zoom-out backdrop.
@@ -499,6 +504,14 @@
   function applyClockAppearance(clock, appearance) {
     clock.dataset.ink = appearance.dark ? 'dark' : 'light';
     clock.style.setProperty('--frame-clock-scrim', appearance.scrim);
+  }
+
+  function updateFrameClock(image, prefs) {
+    const clock = $('frameClock');
+    const placement = chooseClockPosition(image, prefs);
+    clock.dataset.position = placement;
+    applyClockAppearance(clock, clockAppearance(image, prefs, placement));
+    scheduleActivityLayout();
   }
 
   // Score a tiny, already-cropped canvas. Quiet/darker areas give white clock type room.
@@ -737,7 +750,7 @@
     $('frameDepthChoice').checked = editorDraft.depth === true;
     $('frameDepthChoice').disabled = editorSaving || !collection.photos.find(p => p.id === editorPhotoId)?.foreground?.url;
     $('frameZoom').value = zoomValue(values.zoom);
-    $('frameZoomValue').textContent = `${zoomValue(values.zoom)}%${zoomValue(values.zoom) === 100 ? ' · Fill' : ''}`;
+    $('frameZoomValue').textContent = `${Math.round(zoomValue(values.zoom))}%${zoomValue(values.zoom) === 100 ? ' · Fill' : ''}`;
     $('frameCropX').value = clamp(values.position_x);
     $('frameCropY').value = clamp(values.position_y);
     $('frameCropXValue').textContent = `${Math.round(clamp(values.position_x))}%`;
@@ -837,6 +850,14 @@
     return result;
   }
 
+  async function writePhotoPreferences(id, values, merge = false) {
+    const body = { photo_preferences: { [id]: values } };
+    if (merge) body.merge_photo_preferences = true;
+    const result = await postConfig(body);
+    collection.photo_preferences[id] = result.photo_preferences[id];
+    preferenceRevision++;
+  }
+
   async function savePhotoPreferences() {
     if (!editorPhotoId || editorSaving) return;
     const id = editorPhotoId;
@@ -845,8 +866,7 @@
     updatePhotosApp();
     setMessage('framePhotoSaveStatus','Saving…');
     try {
-      await postConfig({ photo_preferences:{ [id]:draft } });
-      collection.photo_preferences[id] = draft;
+      await writePhotoPreferences(id, draft);
       editorDirty = false;
       activeKey = '';
       selectScheduledPhoto();
@@ -884,6 +904,151 @@
     finally { if (button.isConnected) button.disabled = false; }
   }
 
+  function renderLiveCrop(prefs) {
+    const { image, foreground, blur } = cropEdit;
+    applyPhotoGeometry(image, image, prefs);
+    if (foreground.classList.contains('is-active')) {
+      applyPhotoGeometry(foreground.firstElementChild, image, prefs, foreground);
+    }
+    blur.classList.toggle('is-active', prefs.zoom < 100);
+  }
+
+  function openCropEditor() {
+    const view = $('dashboardView');
+    const image = $(`framePhoto${activeLayer}`);
+    if (!image.naturalWidth || document.hidden || bridge.isOverlayOpen()
+        || view.closest('[inert],[hidden]') || document.querySelector('dialog[open]')) return;
+    // Keep this exact layer, even if a rotation or newly arrived cutout is loading.
+    loadVersion++;
+    pendingKey = '';
+    pendingPhotoId = null;
+    cropEdit = {
+      id: activePhoto.id, image,
+      foreground: $(`frameForeground${activeLayer}`), blur: $(`frameBlur${activeLayer}`),
+      initial: activeCrop, draft: { ...activeCrop }, saving: false
+    };
+    syncRotationPause();
+    view.classList.remove('controls-visible');
+    view.classList.add('is-adjusting');
+    setMessage('frameCropStatus', 'Drag to move · Pinch to zoom');
+    $('frameCropBar').hidden = false;
+    $('frameCropSave').focus({ preventScroll:true });
+  }
+
+  function closeCropEditor({ saved = false } = {}) {
+    if (!saved) {
+      renderLiveCrop(cropEdit.initial);
+      updateFrameClock(cropEdit.image, cropEdit.initial);
+    }
+    cropEdit = null;
+    $('frameCropBar').hidden = true;
+    const view = $('dashboardView');
+    view.classList.remove('is-adjusting');
+    if (!bridge.isOverlayOpen() && !view.closest('[inert],[hidden]')) view.focus({ preventScroll:true });
+    selectScheduledPhoto();
+  }
+
+  async function saveLiveCrop() {
+    if (!cropEdit || cropEdit.saving) return;
+    const { id, draft, initial } = cropEdit;
+    const changes = {};
+    for (const key of ['position_x', 'position_y', 'zoom']) {
+      if (Math.abs(draft[key] - initial[key]) > .005) changes[key] = Math.round(draft[key] * 100) / 100;
+    }
+    if (!Object.keys(changes).length) { closeCropEditor(); return; }
+    cropEdit.saving = true;
+    $('frameCropSave').disabled = $('frameCropCancel').disabled = true;
+    setMessage('frameCropStatus', 'Saving…');
+    try {
+      await writePhotoPreferences(id, changes, true);
+      closeCropEditor({ saved:true });
+    } catch {
+      cropEdit.saving = false;
+      setMessage('frameCropStatus', 'Couldn’t save. Tap Save to retry.', true);
+    } finally {
+      $('frameCropSave').disabled = $('frameCropCancel').disabled = false;
+    }
+  }
+
+  function contactCenter(points) {
+    const [first, second] = points.values();
+    if (!second) return { ...first, distance:0 };
+    return { x:(first.x + second.x) / 2, y:(first.y + second.y) / 2,
+      distance:Math.hypot(second.x - first.x, second.y - first.y) };
+  }
+
+  function moveLiveCrop(before, after, bounds) {
+    const { image, draft } = cropEdit;
+    const photo = photoGeometry(image, draft, bounds.width, bounds.height);
+    const zoom = before.distance > 0 ? zoomValue(draft.zoom * after.distance / before.distance) : draft.zoom;
+    const scale = zoom / draft.zoom;
+    // Keep the same image pixel under the finger or pinch midpoint as it moves.
+    const left = after.x - bounds.left - (before.x - bounds.left - photo.x) * scale;
+    const top = after.y - bounds.top - (before.y - bounds.top - photo.y) * scale;
+    const roomX = bounds.width - photo.width * scale, roomY = bounds.height - photo.height * scale;
+    if (Math.abs(roomX) > .01) draft.position_x = clamp(100 * left / roomX);
+    if (Math.abs(roomY) > .01) draft.position_y = clamp(100 * top / roomY);
+    draft.zoom = zoom;
+    renderLiveCrop(draft);
+  }
+
+  function bindPhotoGestures() {
+    const view = $('dashboardView');
+    const controls = 'button,a,input,select,textarea,[role="button"],#frameChrome,.frame-glass,#frameCropBar';
+    const points = new Map();
+    let holdTimer, start, suppressClick = false;
+    function cancelHold() { clearTimeout(holdTimer); start = null; }
+
+    view.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || event.target.closest(controls) || !activePhoto) return;
+      if (!points.size) suppressClick = Boolean(cropEdit);
+      if (cropEdit?.saving) return;
+      const point = { x:event.clientX, y:event.clientY };
+      points.set(event.pointerId, point);
+      view.setPointerCapture(event.pointerId);
+      if (cropEdit) return;
+      cancelHold();
+      if (points.size > 1) { suppressClick = true; return; }
+      start = point;
+      const id = activePhoto.id;
+      holdTimer = setTimeout(() => {
+        suppressClick = true;
+        if (activePhoto?.id === id) openCropEditor();
+        start = null;
+      }, 500);
+    });
+    view.addEventListener('pointermove', event => {
+      if (!points.has(event.pointerId)) return;
+      const before = contactCenter(points);
+      const point = { x:event.clientX, y:event.clientY };
+      points.set(event.pointerId, point);
+      if (cropEdit && !cropEdit.saving) moveLiveCrop(before, contactCenter(points), view.getBoundingClientRect());
+      else if (start && Math.hypot(point.x - start.x, point.y - start.y) > 10) {
+        cancelHold();
+        suppressClick = true;
+      }
+    });
+    function endPointer(event) {
+      if (event.type === 'lostpointercapture' && event.target !== view) return;
+      if (!points.delete(event.pointerId)) return;
+      cancelHold();
+      if (event.type !== 'pointerup') suppressClick = true;
+      if (!points.size && cropEdit && !cropEdit.saving) updateFrameClock(cropEdit.image, cropEdit.draft);
+    }
+    for (const type of ['pointerup','pointercancel','lostpointercapture']) view.addEventListener(type, endPointer);
+    window.addEventListener('blur', () => { cancelHold(); points.clear(); });
+    view.addEventListener('contextmenu', event => {
+      if (activePhoto && !event.target.closest(controls)) event.preventDefault();
+    });
+    view.addEventListener('click', event => {
+      if (cropEdit || event.target.closest('#frameCropBar')) return;
+      showControls();
+      if (event.button === 0 && !event.target.closest(controls) && !(suppressClick && event.detail)) advancePhoto();
+    });
+    $('frameCropCancel').addEventListener('click', () => closeCropEditor());
+    $('frameCropSave').addEventListener('click', saveLiveCrop);
+  }
+
   function init(api) {
     bridge = api;
     $('frameAppsGrid').innerHTML = APPS.map(([id,label,icon]) => `<button class="frame-app-tile" data-app="${id}"><i class="${icon}" aria-hidden="true"></i><span>${label}</span></button>`).join('');
@@ -898,13 +1063,17 @@
       if (event.target === $('frameAppsDialog') && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) closeApps();
     });
     $('frameAppsDialog').addEventListener('close', showControls);
-    $('dashboardView').addEventListener('click', event => {
-      showControls();
-      if (event.button !== 0 || event.target.closest('button,a,input,select,textarea,[role="button"],#frameChrome,.frame-glass')) return;
-      advancePhoto();
-    });
+    bindPhotoGestures();
     $('dashboardView').addEventListener('focusin', showControls);
     $('dashboardView').addEventListener('keydown', event => {
+      if (cropEdit) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!cropEdit.saving) closeCropEditor();
+        }
+        return;
+      }
       showControls();
       if (event.target === $('dashboardView') && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); $('btnOpenApps').focus(); }
       if (event.target === $('dashboardView') && event.key === 'ArrowRight') { event.preventDefault(); advancePhoto(); }
@@ -930,7 +1099,7 @@
     setInterval(refreshPhotos,30000);
   }
 
-  window.DashFrame = { init, update(data) { latestData = data; syncRotationPause(); updateActivities(data); }, setConnection, renderPhotos, showControls, closeApps, syncRotationPause, resize: resizeFrame, setWorkspace(next) {
+  window.DashFrame = { init, update(data) { latestData = data; syncRotationPause(); updateActivities(data); }, setConnection, renderPhotos, showControls, closeApps, syncRotationPause, isAdjustingPhoto: () => Boolean(cropEdit), resize: resizeFrame, setWorkspace(next) {
     if (JSON.stringify(next) === JSON.stringify(workspace)) return;
     workspace = next; updateActivities(latestData); resizeFrame();
   } };

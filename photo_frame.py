@@ -256,12 +256,16 @@ class PhotoFrameManager:
 
         Omit token to retain it. An explicit empty token disconnects cloud sync.
         A photo's empty preference object restores its automatic defaults.
+        With merge_photo_preferences, only the supplied fields are changed.
         This does not delete the last downloaded photographs.
         """
         if not isinstance(updates, dict):
             raise ValueError("Photo settings must be an object")
-        if any(key not in {"cloud_url", "token", "photo_preferences", "sync_now"} for key in updates):
+        if any(key not in {"cloud_url", "token", "photo_preferences", "merge_photo_preferences", "sync_now"} for key in updates):
             raise ValueError("Unknown photo setting")
+        merge_preferences = updates.get("merge_photo_preferences", False)
+        if not isinstance(merge_preferences, bool):
+            raise ValueError("merge_photo_preferences must be true or false")
         if "sync_now" in updates and not isinstance(updates["sync_now"], bool):
             raise ValueError("Sync now must be true or false")
         with self._lock:
@@ -275,6 +279,9 @@ class PhotoFrameManager:
                 updated["token"] = token.strip()
             if "photo_preferences" in updates:
                 supplied = self._validate_preferences(updates["photo_preferences"])
+                if merge_preferences:
+                    supplied = {photo_id: {**self._config["photo_preferences"].get(photo_id, {}), **fields}
+                                for photo_id, fields in supplied.items()}
                 updated["photo_preferences"] = self._validate_preferences({
                     **self._config["photo_preferences"], **supplied,
                 })

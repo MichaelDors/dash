@@ -159,6 +159,20 @@ class FrameRoutesTest(unittest.TestCase):
                 self.assertEqual(restored.get_config()["photo_preferences"]["a" * 64]["clock"], position)
         self.controller.handle_wide_action.assert_not_called()
 
+    def test_touch_crop_updates_only_the_changed_fields(self):
+        first, other = "a" * 64, "b" * 64
+        self.request("POST", "/api/frame/config", {"photo_preferences": {
+            first: {"clock": "top-right", "depth": True, "position_y": 70}, other: {"zoom": 80},
+        }})
+        response = self.request("POST", "/api/frame/config", {"merge_photo_preferences": True,
+                                "photo_preferences": {first: {"position_x": 12.5, "zoom": 143.2}}})
+        self.assertIn(b"200 OK", response)
+        expected = {first: {"clock": "top-right", "depth": True, "position_y": 70, "position_x": 12.5, "zoom": 143.2},
+                    other: {"zoom": 80}}
+        self.assertEqual(PhotoFrameManager(Path(self.temp.name)).get_config()["photo_preferences"], expected)
+        self.request("POST", "/api/frame/config", {"photo_preferences": {first: {}}})
+        self.assertEqual(self.controller.photo_frame.get_config()["photo_preferences"], {first: {}, other: {"zoom": 80}})
+
     def test_first_upgrade_fetches_only_missing_new_assets(self):
         with patch("dash_app.__file__", str(Path(self.temp.name) / "dash_app.py")), \
                 patch("dash_app.dash_launcher.sync_file", return_value=(True, None)) as sync, \
