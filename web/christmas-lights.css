@@ -1,0 +1,30 @@
+/* Above the cast receiver (90000), below the screen-off cover (99999). */
+.frame-christmas-lights {
+  position:fixed; inset:0 0 auto; z-index:90001;
+  width:100%; height:min(104px,12vh); overflow:hidden; pointer-events:none;
+}
+.frame-light-cord,.frame-light-bulbs { position:absolute; inset:0; width:100%; height:100%; }
+.frame-christmas-lights[hidden],
+body:has(#displayOffOverlay.is-off, #dashboardView.is-adjusting) .frame-christmas-lights { display:none; }
+:where(body:has(
+  #appContainer:not([hidden]):not([inert]) .frame-view.controls-visible,
+  #workspaceRoot.controls-visible:not([hidden])
+)) .frame-christmas-lights { opacity:.3; }
+body:has(#settingsOverlayView.is-visible, #appOverlayView.is-visible, #connectModal.active) .frame-christmas-lights,
+dialog[open] > .frame-christmas-lights { opacity:.55; }
+.frame-bulb-twinkle {
+  position:absolute; width:32px; height:32px; margin:-8px 0 0 -16px; transform-origin:50% 25%;
+  animation:frame-bulb-twinkle 4s ease-in-out infinite;
+}
+@keyframes frame-bulb-twinkle {
+  0%, 100% { opacity:.62; }
+  26% { opacity:1; }
+  49% { opacity:.77; }
+  74% { opacity:.22; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .frame-bulb-twinkle { animation:none; opacity:.85; }
+}
+@media (max-height:520px) and (min-width:621px) {
+  .frame-christmas-lights { height:14vh; }
+}

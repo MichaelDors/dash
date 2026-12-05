@@ -241,21 +241,18 @@
     const img = new Image();
     let handled = false;
 
-    const startTransition = async () => {
+    const startTransition = () => {
       if (abort.signal.aborted || handled || thisToken !== spotifyBgPreloadToken) return;
       handled = true;
 
       if (!layerA || !layerB) return;
-
-      const posY = await focalPromise.catch(() => 30);
-      if (abort.signal.aborted || thisToken !== spotifyBgPreloadToken) return;
 
       const incoming = activeSpotifyBgLayer === "A" ? layerB : layerA;
       const outgoing = activeSpotifyBgLayer === "A" ? layerA : layerB;
 
       // 1. Prepare incoming layer state with transition temporarily disabled
       incoming.style.transition = "none";
-      incoming.style.backgroundPosition = `center ${posY}%`;
+      incoming.style.backgroundPosition = `center ${spotifyFocalCache.get(bgImageUrl) || 30}%`;
       incoming.style.backgroundImage = cssUrl;
       incoming.className = "spotify-bg-layer"; // opacity 0, scale 1.22, blur 28px
       void incoming.offsetWidth; // force reflow
@@ -267,6 +264,12 @@
 
       // 3. Swap active layer reference
       activeSpotifyBgLayer = activeSpotifyBgLayer === "A" ? "B" : "A";
+      // The new song can be shown while its artist photo is being analyzed.
+      focalPromise.then(posY => {
+        if (!abort.signal.aborted && thisToken === spotifyBgPreloadToken) {
+          incoming.style.backgroundPosition = `center ${posY}%`;
+        }
+      });
     };
 
     img.onload = startTransition;
@@ -662,6 +665,8 @@
       on(seek, 'pointerdown', () => { scrubbing = true; context.showControls(); });
       on(seek, 'input', () => { scrubbing = true; progress((latest.duration_ms || 0) * seek.value / 1000); });
       on(seek, 'change', () => { scrubbing = false; context.sendAction('spotify_seek', { position_ms: Math.round((latest.duration_ms || 0) * seek.value / 1000) }); });
+      // Tapping the thumb without moving it does not fire a change event.
+      on(seek, 'pointerup', () => { scrubbing = false; });
       on(seek, 'pointercancel', () => { scrubbing = false; });
       on(get('fsSpotArtImg'), 'error', () => { get('fsSpotArtImg').style.display = 'none'; });
       setControls(visible);
@@ -681,6 +686,7 @@
       const nextMode = !latest.authenticated || ['not_authenticated','not_configured'].includes(connection) ? 'connect' : !latest.track_name || connection === 'idle' ? 'idle' : 'track';
       if (mode !== nextMode) {
         mode = nextMode;
+        scrubbing = false;
         if (mode === 'track') showTrack();
         else {
           content.innerHTML = mode === 'connect' ? `<div id="fsSpotifyNotConnected" style="display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; height:100%; gap:1.5rem;">
@@ -704,12 +710,16 @@
           const button = content.querySelector('button'); if (button) on(button, 'click', context.openSettings);
         }
       }
-      updateSpotifyAccentColor(latest.artist_image_url || latest.album_art_url, latest.album_art_url);
-      if (mode !== 'track') { root.style.setProperty('--spotify-accent', mode === 'idle' ? '#1db954' : '#00f2fe'); return; }
+      if (mode !== 'track') {
+        updateSpotifyAccentColor(null);
+        root.style.setProperty('--spotify-accent', mode === 'idle' ? '#1db954' : '#00f2fe');
+        return;
+      }
       const trackText = get('fsSpotTitle').querySelector('.title-text');
       const artistText = get('fsSpotArtist').querySelector('.artist-text');
-      const changed = trackText.textContent !== latest.track_name || artistText.textContent !== latest.artist_name;
-      text(trackText, latest.track_name); text(artistText, latest.artist_name || 'Unknown Artist');
+      const artist = latest.artist_name || 'Unknown Artist';
+      const changed = trackText.textContent !== latest.track_name || artistText.textContent !== artist;
+      text(trackText, latest.track_name); text(artistText, artist);
       updateSpotifyArtImage(get('fsSpotArtImg'), latest.album_art_url, 'fsSpotSweep');
       const playIcon = get('fsSpotPlay').querySelector('i');
       playIcon.className = `fa-solid ${latest.is_playing ? 'fa-pause' : 'fa-play'}`;

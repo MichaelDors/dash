@@ -44,11 +44,21 @@ def _ensure_photo_frame_assets() -> None:
     branch = os.getenv("GITHUB_BRANCH", "main").strip()
     if not repo:
         return
-    for filename in ("photo_frame.py", "web/frame.js", "web/frame.css", "web/frame-setup.html"):
-        if not (root / filename).is_file():
-            ok, _error = dash_launcher.sync_file(repo, branch, filename)
-            if not ok:
-                print(f"Photo frame file is unavailable: {filename}. Run Update Software to retry.")
+    for filename in ("photo_frame.py", "web/frame.js", "web/frame.css", "web/frame-setup.html",
+                     "web/christmas-lights.css", "web/christmas-lights.js", "web/wifi.html"):
+        path = root / filename
+        if path.is_file():
+            if filename != "web/wifi.html":
+                continue
+            # Earlier launchers never updated an already-installed Wi-Fi page.
+            try:
+                if b"/christmas-lights.js" in path.read_bytes():
+                    continue
+            except OSError:
+                pass
+        ok, _error = dash_launcher.sync_file(repo, branch, filename)
+        if not ok:
+            print(f"Dashboard file is unavailable: {filename}. Run Update Software to retry.")
 
 
 def _ensure_sports_assets() -> None:
@@ -224,6 +234,7 @@ OLED_ENABLED = os.getenv("DASH_OLED", "1") == "1"
 DIAL_HOLD_WIDGET_SECONDS = 1.0
 DIAL_HOLD_EXIT_SECONDS = 3.0
 DIAL_EXIT_UNFILL_SECONDS = 0.6
+SPOTIFY_ACTIVE_POLL_SECONDS = 1.0
 SPOTIFY_BACKGROUND_POLL_SECONDS = 15.0
 SPOTIFY_AUTO_SWITCH_IDLE_SECONDS = 60.0
 SERVER_BIND_MAX_RETRIES = 5
@@ -2136,10 +2147,15 @@ class SpotifyApp(App):
                         else:
                             self.album_art_url = ""
 
+                        if can_apply_playback_state:
+                            self.progress_ms = int(data.get("progress_ms", 0) or 0)
+                            self.is_playing = bool(data.get("is_playing", False))
+
                         # Fetch max resolution artist picture from Spotify API
                         primary_artist_id = artists[0].get("id") if artists and isinstance(artists[0], dict) else None
                         if primary_artist_id:
                             if primary_artist_id not in self._artist_image_cache:
+                                self.artist_image_url = ""
                                 try:
                                     artist_data = self.client.get_artist(primary_artist_id)
                                     if isinstance(artist_data, dict):
@@ -2167,9 +2183,6 @@ class SpotifyApp(App):
                         self.progress_ms = 0
                         self.is_playing = False
 
-                    if can_apply_playback_state and item:
-                        self.progress_ms = int(data.get("progress_ms", 0) or 0)
-                        self.is_playing = bool(data.get("is_playing", False))
                 elif can_apply_playback_state:
                     self.is_playing = False
                     self.progress_ms = 0
@@ -2186,15 +2199,13 @@ class SpotifyApp(App):
                 self._fetch_in_flight = False
         threading.Thread(target=fetch, daemon=True).start()
 
-    def update(self, now: float, dt: float) -> None:
+    def update(self, now: float, dt: float, *, poll_interval: float = SPOTIFY_ACTIVE_POLL_SECONDS) -> None:
         if not self.client.is_authenticated():
             return
 
-        if now - self.last_fetch_time > 1.0 and self._scrub_target is None:
-            self._fetch_now()
-            self.last_fetch_time = now
-            
-        if self._scrub_target is not None and now - self._last_scrub_time > 0.5:
+        if self._scrub_target is not None:
+            if now - self._last_scrub_time <= 0.5:
+                return
             target = self._scrub_target
             self._scrub_target = None
             self._last_user_action_time = now
@@ -2202,17 +2213,18 @@ class SpotifyApp(App):
             self.progress_ms = target
             self.last_fetch_time = now
 
-        if self.is_playing and self._scrub_target is None and self.duration_ms > 0:
+        if self.is_playing and self.duration_ms > 0:
             self.progress_ms = min(self.duration_ms, self.progress_ms + int(dt * 1000))
+            # Check for the next song at the boundary, even on the slower background poll.
+            if self.progress_ms == self.duration_ms:
+                poll_interval = SPOTIFY_ACTIVE_POLL_SECONDS
+
+        if not self._fetch_in_flight and now - self.last_fetch_time >= poll_interval:
+            self.last_fetch_time = now
+            self._fetch_now()
 
     def update_background(self, now: float, dt: float) -> None:
-        if not self.client.is_authenticated():
-            return
-        if now - self.last_fetch_time > SPOTIFY_BACKGROUND_POLL_SECONDS and self._scrub_target is None:
-            self._fetch_now()
-            self.last_fetch_time = now
-        if self.is_playing and self._scrub_target is None and self.duration_ms > 0:
-            self.progress_ms = min(self.duration_ms, self.progress_ms + int(dt * 1000))
+        self.update(now, dt, poll_interval=SPOTIFY_BACKGROUND_POLL_SECONDS)
 
     def consume_playback_started_event(self) -> bool:
         started = self._playback_started_event
@@ -2986,8 +2998,9 @@ class DashboardController:
         with self._lock:
             for widget in self.widgets:
                 widget.update(now)
-            if self.active_app is not None:
-                self.active_app.update(now, dt)
+            active_app = self.active_app
+            if active_app is not None:
+                active_app.update(now, dt)
                 self._update_exit_hold_locked(now, dt)
                 if isinstance(self.active_app, SpotifyApp):
                     if self.spotify_app is not None:
@@ -3016,17 +3029,18 @@ class DashboardController:
                                     time_widget_index = next((idx for idx, w in enumerate(self.widgets) if isinstance(w, TimeWidget)), 0)
                                     self.current_widget_index = time_widget_index
             else:
-                if self.spotify_app is not None:
-                    self.spotify_app.update_background(now, dt)
-                    if self.spotify_app.consume_playback_started_event() and self._should_auto_switch_to_spotify_locked(now):
-                        self._launch_app_locked("spotify")
-                        self._spotify_app_auto_opened = True
-                        self._spotify_accumulated_play_time = 0.0
-                        self._spotify_pause_start_time = 0.0
-                    else:
-                        self.spotify_app.consume_playback_stopped_event()
                 self._dial_exit_progress = 0.0
                 self._dial_exit_hold_active = False
+            # The web player uses this same playback state while the OLED runs other apps.
+            if self.spotify_app is not None and active_app is not self.spotify_app:
+                self.spotify_app.update_background(now, dt)
+                if self.spotify_app.consume_playback_started_event() and self._should_auto_switch_to_spotify_locked(now):
+                    self._launch_app_locked("spotify")
+                    self._spotify_app_auto_opened = True
+                    self._spotify_accumulated_play_time = 0.0
+                    self._spotify_pause_start_time = 0.0
+                else:
+                    self.spotify_app.consume_playback_stopped_event()
             self._update_power_off_locked(now, dt)
             self._update_sports_preview_locked(now)
             self._update_restart_locked(now, dt)
