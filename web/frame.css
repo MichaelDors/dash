@@ -17,18 +17,21 @@
 .frame-photo.is-active,.frame-view>.frame-foreground.is-active { transform:scale(1); filter:blur(0); }
 .frame-photo.is-outgoing,.frame-view>.frame-foreground.is-outgoing { transform:scale(1.025); filter:blur(8px); opacity:0; }
 .frame-bottom,.frame-chrome { z-index:3; }
-.frame-christmas-lights { position:absolute; inset:0 0 auto; z-index:2; width:100%; height:min(52px,7%); pointer-events:none; }
-.frame-christmas-lights canvas { position:absolute; inset:0; width:100%; height:100%; }
+.frame-christmas-lights { position:absolute; inset:0 0 auto; z-index:2; width:100%; height:min(104px,12%); overflow:hidden; pointer-events:none; }
+.frame-light-cord,.frame-light-bulbs { position:absolute; inset:0; width:100%; height:100%; }
 .frame-view.controls-visible .frame-christmas-lights { opacity:.3; }
-@keyframes frame-bulb-twinkle {
-  0%, 29%, 66%, 100% { opacity:1; }
-  14%, 83% { opacity:.94; }
-  47% { opacity:.84; }
+.frame-bulb-twinkle {
+  position:absolute; width:32px; height:32px; margin:-8px 0 0 -16px; transform-origin:50% 25%;
+  animation:frame-bulb-twinkle 4s ease-in-out infinite;
 }
-@media (prefers-reduced-motion:no-preference) {
-  .frame-bulb-twinkle { animation:frame-bulb-twinkle 4.9s ease-in-out -1.6s infinite; }
-  .frame-bulb-twinkle:nth-child(3) { animation-duration:6.3s; animation-delay:-4.9s; }
-  .frame-bulb-twinkle:nth-child(4) { animation-duration:5.7s; animation-delay:-2.8s; }
+@keyframes frame-bulb-twinkle {
+  0%, 100% { opacity:.62; }
+  26% { opacity:1; }
+  49% { opacity:.77; }
+  74% { opacity:.22; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .frame-bulb-twinkle { animation:none; opacity:.85; }
 }
 .frame-shade { background:linear-gradient(180deg,rgba(0,0,0,.12),transparent 48%,rgba(0,0,0,.12) 70%,rgba(0,0,0,.33)); }
 .frame-clock { isolation:isolate; position:absolute; top:12%; left:6%; color:#fffdf5; text-shadow:0 2px 32px rgba(0,0,0,.34),0 1px 4px rgba(0,0,0,.18); transition:opacity .35s ease; pointer-events:none; }
@@ -189,6 +192,7 @@
  .frame-cloud { padding:18px; }
 }
 @media(max-height:520px) and (min-width:621px) {
+ .frame-christmas-lights { height:14%; }
  .frame-clock { top:16%; }
  .frame-preview-clock { top:16%; }
  .frame-clock[data-position^="middle"] { top:35%; }
