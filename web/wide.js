@@ -110,10 +110,15 @@
     surfaceTimers.set(el, timer);
   }
 
+  function isDisplaySuspended(phone) {
+    return phone?.is_home === false || (phone?.display_suspended
+      ?? (phone?.sleep_focus === true || String(phone?.focus_mode || "").trim().toLowerCase() === "sleep"));
+  }
+
   // Initialize App
   function init() {
-    window.DashFrame?.init({ openApp: openOverlayApp, openSettings: openSettingsOverlay, sendAction, isOverlayOpen: () => Boolean(state.activeOverlayApp) || state.settingsOpen || (window.DashWorkspace?.isPhotoVisible() === false) });
-    window.DashWorkspace?.init({ sendAction, openSettings: openSettingsOverlay, openPhotos: () => openOverlayApp('photos'), isBlocked: () => Boolean(state.activeOverlayApp) || state.settingsOpen });
+    window.DashFrame?.init({ openApp: openOverlayApp, openSettings: openSettingsOverlay, sendAction, isDisplaySuspended, isOverlayOpen: () => Boolean(state.activeOverlayApp) || state.settingsOpen || (window.DashWorkspace?.isPhotoVisible() === false) });
+    window.DashWorkspace?.init({ sendAction, isDisplaySuspended, openSettings: openSettingsOverlay, openPhotos: () => openOverlayApp('photos'), isBlocked: () => Boolean(state.activeOverlayApp) || state.settingsOpen });
     setupEventListeners();
     fetchState();
     setInterval(fetchState, 250);
@@ -122,6 +127,8 @@
 
   // Setup Event Listeners
   function setupEventListeners() {
+    document.getElementById("wakeDisplay").addEventListener("click", () => sendAction("wake"));
+
     // Global auto-blur for buttons on tablet touch/click to prevent sticky selection state
     const autoUnselectButton = (e) => {
       const btn = e.target.closest("button, .touch-btn, .mini-ctrl-btn, .fs-ctrl-btn, .icon-touch-btn");
@@ -552,8 +559,7 @@
     const data = state.latestData;
     if (!data) return;
     const phone = data.phone_state || {};
-    const suspended = phone.is_home === false || phone.sleep_focus === true
-      || String(phone.focus_mode || "").trim().toLowerCase() === "sleep";
+    const suspended = isDisplaySuspended(phone);
 
     window.DashFrame?.update(data);
 
@@ -578,6 +584,7 @@
         if (surface) surface.inert = suspended || (id === "appContainer" && (Boolean(state.activeOverlayApp) || state.settingsOpen || window.DashWorkspace?.isPhotoVisible() === false));
       }
       if (suspended && document.getElementById("frameAppsDialog")?.open) document.getElementById("frameAppsDialog").close();
+      document.getElementById("wakeDisplay").hidden = !suspended || phone.is_home === false;
       elDisplayOff.classList.toggle("is-off", suspended);
       elDisplayOff.classList.toggle("hidden", !suspended);
     }

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from dash import REPO_FILES
 from dash_app import DashRequestHandler, DashboardController, WEB_DIR, _ensure_photo_frame_assets
 from photo_frame import Image, PhotoFrameManager
 
@@ -98,6 +99,18 @@ class FrameRoutesTest(unittest.TestCase):
         for path in ["/wide", "/wide.html", "/touch", "/frame-setup", "/frame.js", "/frame.css"]:
             self.assertIn(b"200 OK", self.request("GET", path), path)
 
+    def test_all_color_pages_load_the_same_seasonal_lights(self):
+        for route in ["/", "/index.html", "/wide", "/wide.html", "/touch", "/wifi",
+                      "/wifi.html", "/frame-setup", "/frame-setup.html"]:
+            with self.subTest(route=route):
+                response = self.request("GET", route)
+                self.assertIn(b"200 OK", response)
+                self.assertEqual(response.count(b'src="/christmas-lights.js"'), 1)
+                self.assertEqual(response.count(b'href="/christmas-lights.css"'), 1)
+        for asset in ["christmas-lights.js", "christmas-lights.css", "wifi.html"]:
+            self.assertIn("web/" + asset, REPO_FILES)
+            self.assertIn(b"200 OK", self.request("GET", "/" + asset), asset)
+
     def test_controller_frame_config_does_not_change_oled_or_phone(self):
         with patch("dash_app.BASE_DIR", Path(self.temp.name)):
             controller = DashboardController(False, spotify_client=MagicMock())
@@ -180,7 +193,26 @@ class FrameRoutesTest(unittest.TestCase):
             (Path(self.temp.name) / "photo_frame.py").write_text("# already installed")
             _ensure_photo_frame_assets()
         self.assertEqual([call.args[2] for call in sync.call_args_list],
-                         ["web/frame.js", "web/frame.css", "web/frame-setup.html"])
+                         ["web/frame.js", "web/frame.css", "web/frame-setup.html",
+                          "web/christmas-lights.css", "web/christmas-lights.js", "web/wifi.html"])
+
+    def test_first_upgrade_refreshes_an_existing_legacy_wifi_page_once(self):
+        root = Path(self.temp.name)
+        (root / "web").mkdir()
+        for filename in ["photo_frame.py", "web/frame.js", "web/frame.css", "web/frame-setup.html",
+                         "web/christmas-lights.css", "web/christmas-lights.js"]:
+            (root / filename).touch()
+        wifi = root / "web/wifi.html"
+        wifi.write_text("<title>Wi-Fi setup</title>")
+        with patch("dash_app.__file__", str(root / "dash_app.py")), \
+                patch("dash_app.dash_launcher.sync_file", return_value=(True, None)) as sync, \
+                patch.dict("os.environ", {"GITHUB_REPO": "test/dash", "GITHUB_BRANCH": "main"}):
+            _ensure_photo_frame_assets()
+            sync.assert_called_once_with("test/dash", "main", "web/wifi.html")
+            sync.reset_mock()
+            wifi.write_bytes((WEB_DIR / "wifi.html").read_bytes())
+            _ensure_photo_frame_assets()
+            sync.assert_not_called()
 
 
 if __name__ == "__main__":

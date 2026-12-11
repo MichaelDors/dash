@@ -10,7 +10,6 @@
   const $ = selector => shell.querySelector(selector);
   const name = appId => definitions.find(app => app.id === appId)?.name || appId;
   const photoVisible = () => model.mode === 'home' || model.panes.some(pane => pane.appId === 'clock');
-  const isSuspended = () => latest.phone_state?.is_home === false || latest.phone_state?.sleep_focus === true || String(latest.phone_state?.focus_mode || '').trim().toLowerCase() === 'sleep';
   const setText = (node, value) => window.DashValueMotion.setText(node, value);
 
   function setControls(visible, keyboard = false) {
@@ -277,8 +276,9 @@
   function update(data, { connected = true } = {}) {
     latest = data || latest; offline = !connected;
     // Native modal dialogs sit above the privacy cover regardless of z-index.
-    if (isSuspended() && picker.open) picker.close();
-    blocked = Boolean(bridge.isBlocked?.() || picker.open || document.getElementById('frameAppsDialog')?.open || isSuspended());
+    const suspended = bridge.isDisplaySuspended(latest.phone_state);
+    if (suspended && picker.open) picker.close();
+    blocked = Boolean(bridge.isBlocked?.() || picker.open || document.getElementById('frameAppsDialog')?.open || suspended);
     model.update(latest, performance.now(), { connected, blocked: blocked || window.DashFrame?.isAdjustingPhoto?.() });
     renderLayout(); updateViews(); renderIsland();
     window.DashFrame?.setWorkspace?.({ split: model.mode === 'split', visibleApps: model.panes.map(pane => pane.appId) });

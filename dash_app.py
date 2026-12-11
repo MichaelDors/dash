@@ -225,6 +225,7 @@ MOTION_DIM_DELAY = 30
 MOTION_OFF_DELAY = 90
 MOTION_CHECK_INTERVAL = 0.5
 MOTION_DEBUG = True
+SLEEP_WAKE_HOUR = 8
 
 # --- APP SETTINGS ---
 HTTP_HOST = os.getenv("DASH_HOST", "0.0.0.0")
@@ -569,6 +570,8 @@ class PhoneStateManager:
         self.sleep_focus: bool = False
         self.is_home: bool = True
         self.focus_mode: str = "none"
+        self._wake_at: Optional[float] = None
+        self._manual_sleep_wake = False
         self.battery_level: Optional[int] = None
         self.last_updated: Optional[str] = None
         self.last_sync_source: str = "init"
@@ -578,9 +581,12 @@ class PhoneStateManager:
         if self.filepath.exists():
             try:
                 data = json.loads(self.filepath.read_text(encoding="utf-8"))
-                self.sleep_focus = bool(data.get("sleep_focus", False))
                 self.is_home = bool(data.get("is_home", True))
                 self.focus_mode = str(data.get("focus_mode", "none"))
+                self.sleep_focus = bool(data.get("sleep_focus") or self.focus_mode.strip().lower() == "sleep")
+                wake_at = data.get("wake_at")
+                self._wake_at = wake_at if isinstance(wake_at, (int, float)) else None
+                self._manual_sleep_wake = self.sleep_focus and data.get("manual_sleep_wake") is True
                 self.battery_level = data.get("battery_level")
                 self.last_updated = data.get("last_updated")
                 self.last_sync_source = data.get("last_sync_source", "local")
@@ -593,6 +599,8 @@ class PhoneStateManager:
                 "sleep_focus": self.sleep_focus,
                 "is_home": self.is_home,
                 "focus_mode": self.focus_mode,
+                "wake_at": self._wake_at,
+                "manual_sleep_wake": self._manual_sleep_wake,
                 "battery_level": self.battery_level,
                 "last_updated": self.last_updated,
                 "last_sync_source": self.last_sync_source,
@@ -613,11 +621,14 @@ class PhoneStateManager:
         source: str = "local",
     ) -> Dict[str, Any]:
         with self._lock:
+            now = time.time()
+            local_now = datetime.fromtimestamp(now)
+            was_sleeping = self.sleep_focus
             if sleep_focus is not None:
                 self.sleep_focus = bool(sleep_focus)
                 if self.sleep_focus:
                     self.focus_mode = "sleep"
-                elif self.focus_mode == "sleep":
+                elif self.focus_mode.strip().lower() == "sleep":
                     self.focus_mode = "none"
 
             if is_home is not None:
@@ -625,8 +636,17 @@ class PhoneStateManager:
 
             if focus_mode is not None:
                 self.focus_mode = str(focus_mode)
-                if self.focus_mode.lower() == "sleep":
+                if self.focus_mode.strip().lower() == "sleep":
                     self.sleep_focus = True
+                elif sleep_focus is None:
+                    self.sleep_focus = False
+
+            if self.sleep_focus != was_sleeping:
+                self._wake_at = None
+                if was_sleeping and not self._manual_sleep_wake:
+                    morning = local_now.replace(hour=SLEEP_WAKE_HOUR, minute=0, second=0, microsecond=0)
+                    self._wake_at = max(now, morning.timestamp())
+                self._manual_sleep_wake = False
 
             if battery_level is not None:
                 try:
@@ -635,17 +655,41 @@ class PhoneStateManager:
                     pass
 
             self.last_sync_source = source
-            self.last_updated = datetime.now().isoformat(timespec="seconds")
+            self.last_updated = local_now.isoformat(timespec="seconds")
 
         self.save()
         return self.get_state()
 
+    def manual_wake(self) -> None:
+        """Dismiss this sleep period without changing the phone's Focus."""
+        with self._lock:
+            if not self.is_home or self._manual_sleep_wake:
+                return
+            if not self.sleep_focus and self._wake_at is None:
+                return
+            self._manual_sleep_wake = self.sleep_focus
+            self._wake_at = None
+        self.save()
+
+    def take_due_wake(self, now: float) -> bool:
+        """Deliver a scheduled wake once, provided the phone is still awake and home."""
+        with self._lock:
+            if self._wake_at is None or now < self._wake_at:
+                return False
+            self._wake_at = None
+            should_wake = self.is_home and not self.sleep_focus
+        self.save()
+        return should_wake
+
     def get_state(self) -> Dict[str, Any]:
         with self._lock:
+            asleep = self.sleep_focus and not self._manual_sleep_wake
+            waiting = self._wake_at is not None and time.time() < self._wake_at
             return {
                 "sleep_focus": self.sleep_focus,
                 "is_home": self.is_home,
                 "focus_mode": self.focus_mode,
+                "display_suspended": not self.is_home or asleep or waiting,
                 "battery_level": self.battery_level,
                 "last_updated": self.last_updated,
                 "last_sync_source": self.last_sync_source,
@@ -787,14 +831,8 @@ class ConvexCloudSyncer:
                     battery_level = state_dict.get("battery_level")
 
                     if sleep_focus is not None or is_home is not None or focus_mode is not None or battery_level is not None:
-                        current = self.phone_state.get_state()
-                        changed = False
-                        if sleep_focus is not None and bool(sleep_focus) != current["sleep_focus"]:
-                            changed = True
-                        if is_home is not None and bool(is_home) != current["is_home"]:
-                            changed = True
-
-                        self.phone_state.update_state(
+                        previous = self.phone_state.get_state()
+                        current = self.phone_state.update_state(
                             sleep_focus=sleep_focus,
                             is_home=is_home,
                             focus_mode=focus_mode,
@@ -802,7 +840,7 @@ class ConvexCloudSyncer:
                             source="convex",
                         )
 
-                        if changed:
+                        if any(previous[key] != current[key] for key in ("sleep_focus", "is_home")):
                             self.motion_manager.sync_power_state()
                             if self.controller:
                                 self.controller.mark_state_dirty()
@@ -829,7 +867,7 @@ class MotionSensorManager:
         self.last_activity_time = time.time()
         self.motion_detected = False
         self.display_dimmed = False
-        self.display_off = False
+        self.display_off = self._phone_display_state()["display_suspended"]
         if os.environ.get("DASH_QUIET_UPDATE") == "1":
             self.last_activity_time = time.time() - 3600
             self.display_off = True
@@ -865,74 +903,58 @@ class MotionSensorManager:
             self._thread.join(timeout=1.0)
             print("Motion manager stopped.")
 
+    def _phone_display_state(self) -> Dict[str, Any]:
+        if self.phone_state:
+            return self.phone_state.get_state()
+        return {"sleep_focus": False, "is_home": True, "display_suspended": False}
+
+    def _wake_display_locked(self, now: float, *, night: bool = False) -> None:
+        self.last_activity_time = now
+        self.display_dimmed = False
+        self.display_off = False
+        brightness = 1 if night else self.settings.max_brightness
+        if self._display_set_brightness:
+            self._display_set_brightness(int(brightness / 100 * 255))
+        if self._display_turn_on:
+            self._display_turn_on()
+
+    def _wake_if_due_locked(self, now: float) -> bool:
+        if self.phone_state and self.phone_state.take_due_wake(now):
+            self._wake_display_locked(now)
+            return True
+        return False
+
     def sync_power_state(self) -> None:
-        """Synchronize display power when phone state (sleep focus / away) updates."""
+        """Apply a phone update to the OLED immediately."""
         with self._lock:
-            is_sleep = bool(self.phone_state and self.phone_state.sleep_focus)
-            is_away = bool(self.phone_state and not self.phone_state.is_home)
-            if is_sleep or is_away:
+            now = time.time()
+            if self._wake_if_due_locked(now):
+                return
+            phone = self._phone_display_state()
+            if phone["display_suspended"]:
                 if not self.display_off:
                     self.display_off = True
                     self.display_dimmed = False
-                    print("Phone state sync: sleep/away active, display turned OFF.")
                     if self._display_turn_off:
                         self._display_turn_off()
-            else:
-                if not self.settings.motion_sensor:
-                    self.display_off = False
-                    self.display_dimmed = False
-                    if self._display_turn_on:
-                        self._display_turn_on()
-                    if self._display_set_brightness:
-                        self._display_set_brightness(int(self.settings.max_brightness / 100 * 255))
+            elif not self.settings.motion_sensor and not phone["sleep_focus"]:
+                self._wake_display_locked(now)
 
     def report_user_activity(self, motion: bool = False) -> None:
         with self._lock:
-            self.last_activity_time = time.time()
-            is_sleep = bool(self.phone_state and self.phone_state.sleep_focus)
-            is_away = bool(self.phone_state and not self.phone_state.is_home)
-
+            phone = self._phone_display_state()
             if motion:
-                # If motion occurred but Sleep Focus or Away mode is active, suppress screen wake
-                if is_sleep or is_away:
-                    self.motion_detected = True
-                    return
-
                 self.motion_detected = True
-                if self.display_off:
-                    print("Motion/activity detected: restoring display from OFF.")
-                elif self.display_dimmed:
-                    print("Motion/activity detected: restoring display from DIM.")
-
-                self.display_dimmed = False
-                self.display_off = False
-
-                if self._display_turn_on:
-                    self._display_turn_on()
-                if self._display_set_brightness:
-                    self._display_set_brightness(int(self.settings.max_brightness / 100 * 255))
-            else:
-                # Physical interaction (dial, physical button, touch/web action) ALWAYS wakes display
-                self.display_dimmed = False
-                self.display_off = False
-
-                if self._display_turn_on:
-                    self._display_turn_on()
-
-                # In sleep focus mode, physical wake is ultra-dim 1% brightness (~2 on 0-255 scale)
-                if is_sleep:
-                    night_brightness = max(1, int(1 / 100 * 255))
-                    if self._display_set_brightness:
-                        self._display_set_brightness(night_brightness)
-                else:
-                    if self._display_set_brightness:
-                        self._display_set_brightness(int(self.settings.max_brightness / 100 * 255))
+                if phone["display_suspended"] or phone["sleep_focus"]:
+                    return
+            elif self.phone_state:
+                self.phone_state.manual_wake()
+            self._wake_display_locked(time.time(), night=phone["sleep_focus"])
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
             elapsed = max(0, int(time.time() - self.last_activity_time))
-            is_sleep = bool(self.phone_state and self.phone_state.sleep_focus)
-            is_away = bool(self.phone_state and not self.phone_state.is_home)
+            phone = self._phone_display_state()
             return {
                 "sensor_available": self.sensor_available,
                 "motion_detected": self.motion_detected,
@@ -940,17 +962,44 @@ class MotionSensorManager:
                 "display_off": self.display_off,
                 "seconds_since_activity": elapsed,
                 "minutes_since_activity": elapsed // 60,
-                "sleep_focus": is_sleep,
-                "is_home": not is_away,
-                "motion_suppressed": is_sleep or is_away,
+                "sleep_focus": phone["sleep_focus"],
+                "is_home": phone["is_home"],
+                "motion_suppressed": phone["display_suspended"] or phone["sleep_focus"],
             }
+
+    def _check_motion(self, sensor_motion: bool, now: float) -> None:
+        with self._lock:
+            if sensor_motion != self.motion_detected and MOTION_DEBUG:
+                print("Motion detected." if sensor_motion else "No motion detected.")
+            self.motion_detected = sensor_motion
+            if self._wake_if_due_locked(now):
+                return
+            phone = self._phone_display_state()
+            motion_allowed = not (phone["display_suspended"] or phone["sleep_focus"])
+            if motion_allowed and (sensor_motion or not self.settings.motion_sensor):
+                if sensor_motion or self.display_dimmed or self.display_off:
+                    self._wake_display_locked(now)
+                else:
+                    self.last_activity_time = now
+                return
+
+            elapsed = now - self.last_activity_time
+            if elapsed >= MOTION_OFF_DELAY and not self.display_off:
+                self.display_off = True
+                self.display_dimmed = False
+                if self._display_turn_off:
+                    self._display_turn_off()
+            elif elapsed >= MOTION_DIM_DELAY and not self.display_dimmed and not self.display_off:
+                self.display_dimmed = True
+                if self._display_set_brightness:
+                    brightness = 1 if phone["sleep_focus"] else self.settings.dim_brightness
+                    self._display_set_brightness(int(brightness / 100 * 255))
 
     def _monitor_loop(self) -> None:
         if MOTION_DEBUG:
             print("Motion monitor loop running.")
 
         while self._running:
-            now = time.time()
             sensor_motion = False
 
             if self.sensor_available:
@@ -963,61 +1012,7 @@ class MotionSensorManager:
                     if MOTION_DEBUG:
                         print(f"Motion sensor read error: {exc}")
 
-            with self._lock:
-                is_sleep = bool(self.phone_state and self.phone_state.sleep_focus)
-                is_away = bool(self.phone_state and not self.phone_state.is_home)
-
-                if sensor_motion:
-                    if is_sleep or is_away:
-                        # Suppress wake: do not turn on screen or reset activity timer
-                        self.motion_detected = True
-                    else:
-                        self.last_activity_time = now
-                        if not self.motion_detected and MOTION_DEBUG:
-                            print("Motion detected.")
-                        self.motion_detected = True
-                        self.display_dimmed = False
-                        self.display_off = False
-                        if self._display_turn_on:
-                            self._display_turn_on()
-                        if self._display_set_brightness:
-                            self._display_set_brightness(int(self.settings.max_brightness / 100 * 255))
-                else:
-                    if self.motion_detected and MOTION_DEBUG:
-                        print("No motion detected.")
-                    self.motion_detected = False
-                    elapsed = now - self.last_activity_time
-                    if elapsed >= MOTION_OFF_DELAY and not self.display_off:
-                        self.display_off = True
-                        self.display_dimmed = False
-                        print("No activity threshold reached: display set to OFF state.")
-                        if self._display_turn_off:
-                            self._display_turn_off()
-                    elif (
-                        elapsed >= MOTION_DIM_DELAY
-                        and not self.display_dimmed
-                        and not self.display_off
-                    ):
-                        self.display_dimmed = True
-                        print("No activity threshold reached: display set to DIM state.")
-                        if self._display_set_brightness:
-                            if is_sleep:
-                                self._display_set_brightness(max(1, int(1 / 100 * 255)))
-                            else:
-                                self._display_set_brightness(int(self.settings.dim_brightness / 100 * 255))
-
-                # Handle motion sensor override (always on when motion_sensor toggle is disabled)
-                if not self.settings.motion_sensor:
-                    if not (is_sleep or is_away):
-                        self.last_activity_time = now
-                        if self.display_dimmed or self.display_off:
-                            self.display_dimmed = False
-                            self.display_off = False
-                            if self._display_turn_on:
-                                self._display_turn_on()
-                            if self._display_set_brightness:
-                                self._display_set_brightness(int(self.settings.max_brightness / 100 * 255))
-
+            self._check_motion(sensor_motion, time.time())
             time.sleep(MOTION_CHECK_INTERVAL)
 
 
@@ -2785,6 +2780,8 @@ class DashboardController:
                 self.motion_manager.report_user_activity(motion=False)
                 return True
             if action in ("activity", "wake", "press"):
+                if action == "wake" and not self.phone_state.is_home:
+                    return True
                 self.motion_manager.report_user_activity(motion=False)
                 self.mark_state_dirty()
                 return True
@@ -3067,8 +3064,7 @@ class DashboardController:
                 self._sports_preview_return_index = None
             return
         phone = self.phone_state.get_state()
-        suspended = (phone.get("is_home") is False or phone.get("sleep_focus")
-                     or str(phone.get("focus_mode", "")).lower() == "sleep")
+        suspended = phone.get("is_home") is False or phone.get("display_suspended")
         spotify_playing = self.spotify_app is not None and self.spotify_app.is_playing
         if (not fresh or not config.get("auto_preview", True) or self.active_app is not None
                 or suspended or spotify_playing or (self.timer_widget and self.timer_widget.running)
@@ -5280,8 +5276,6 @@ def run_dashboard() -> None:
     controller = DashboardController(sensor_available=False)
     controller.motion_manager.sensor_available = sensor_available
     controls = HardwareControls(controller)
-    controls.initialize()
-    controller.start()
 
     oled_driver: Optional[Any] = None
     spi: Optional[Any] = None
@@ -5299,7 +5293,7 @@ def run_dashboard() -> None:
                 GPIO.output(pin, value)
 
             oled_driver = SH1106Driver(spi, _gpio_output, OLED_A0_PIN, OLED_RESN_PIN)
-            oled_driver.init_display(quiet=(os.environ.get("DASH_QUIET_UPDATE") == "1"))
+            oled_driver.init_display(quiet=controller.motion_manager.get_status()["display_off"])
 
             controller.motion_manager.set_display_driver(
                 turn_off=oled_driver.turn_off,
@@ -5316,6 +5310,9 @@ def run_dashboard() -> None:
                 except Exception:
                     pass
                 spi = None
+
+    controls.initialize()
+    controller.start()
 
     DashRequestHandler.controller = controller
     DashRequestHandler.static_root = WEB_DIR

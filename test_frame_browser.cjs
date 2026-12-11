@@ -66,6 +66,7 @@ const server = http.createServer(async(req,res) => {
     let raw='';for await(const chunk of req) raw+=chunk;
     const value=JSON.parse(raw);actions.push(value);
     if(value.action==='activity') mode='on';
+    if(value.action==='wake' && phoneState.is_home) phoneState.display_suspended=false;
     if(value.action==='spotify_toggle') music.is_playing=!music.is_playing;
     if(value.action==='timer_toggle') timer.running=!timer.running;
     if(value.action==='timer_reset') timer={...timer,running:false,minutes:5,seconds:0,time_text:'05:00'};
@@ -189,6 +190,23 @@ async function main() {
     assert.equal(await page.locator('#displayOffOverlay').isVisible(),false);
     assert.equal(actions.length,beforeDisplayActions,'Web visibility must not change hardware state');
     await shot('09-home-with-oled-off');
+
+    for (const sleepFocus of [true, false]) {
+      phoneState.sleep_focus = sleepFocus;
+      phoneState.display_suspended = true;
+      await settle();
+      const beforeTap = actions.length;
+      const cover = page.locator('#displayOffOverlay');
+      assert.equal(await cover.isVisible(), true);
+      assert.equal(await page.locator('#appContainer').evaluate(el => el.inert), true);
+      await page.getByRole('button', { name: 'Wake dashboard' }).tap();
+      await settle();
+      assert.deepEqual(actions.slice(beforeTap), [{action:'wake'}]);
+      assert.equal(await cover.isVisible(), false);
+      assert.equal(await page.locator('#appContainer').evaluate(el => el.inert), false);
+      assert.equal(phoneState.sleep_focus, sleepFocus);
+    }
+    delete phoneState.display_suspended;
 
     // Verify per-photo edits through the real editor and preserve other photos.
     photos=[photoSet[0],photoSet[1]];activatedAt=Date.now();
@@ -505,6 +523,142 @@ async function main() {
     assert.notEqual(await page.locator('#frameTime').innerText(),beforeMinute,'Offline clock must keep advancing');
     assert.equal(await page.locator('.frame-photo.is-active').isVisible(),true);
     apiOffline=false;
+
+    const lights = page.locator('#frameChristmasLights');
+    // The earliest and latest US Thanksgivings exercise both ends of the date rule.
+    for (const [evening, litAfterMidnight] of [
+      ['2024-11-28', true], ['2024-12-31', false], ['2029-11-22', true]
+    ]) {
+      const localEvening = await page.evaluate(day => new Date(day + 'T23:59:50').getTime(), evening);
+      await page.clock.setSystemTime(localEvening);
+      await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+      assert.equal(await lights.isVisible(), !litAfterMidnight, evening);
+      await page.clock.fastForward(12000);
+      assert.equal(await lights.isVisible(), litAfterMidnight, evening + ' after midnight');
+    }
+    for (const [width,height,bulbCount,anchors] of [
+      [1280,800,23,[.3,.7]], [800,480,16,[.3,.7]], [390,844,8,[.5]]
+    ]) {
+      await page.setViewportSize({width,height});
+      await page.waitForFunction(() => {
+        const strand = document.getElementById('frameChristmasLights');
+        return strand.querySelector('.frame-bulb-twinkle') &&
+          strand.querySelector('.frame-light-cord').width === Math.round(strand.clientWidth * Math.min(devicePixelRatio, 2));
+      });
+      const positions = await lights.evaluate(el => {
+        const canvas = el.querySelector('.frame-light-cord');
+        const top = canvas.getContext('2d').getImageData(0, 0, canvas.width, 1).data;
+        const anchors = [];
+        for (let x = 0; x < canvas.width; x++) {
+          if (top[4*x+3] > 32 && (x === 0 || top[4*x-1] <= 32)) anchors.push(x / canvas.width);
+        }
+        const bulbs = [...el.querySelectorAll('.frame-bulb-twinkle')].filter(bulb => {
+          const x = parseFloat(bulb.style.left);
+          return x >= 0 && x <= el.clientWidth;
+        });
+        return {anchors, bulbCount:bulbs.length};
+      });
+      assert.equal(positions.bulbCount,bulbCount);
+      assert.equal(positions.anchors.length,anchors.length);
+      anchors.forEach((x,i) => assert.ok(Math.abs(positions.anchors[i] - x) < .02,'Outer droops extend offscreen'));
+      const band = await lights.boundingBox();
+      assert.ok(band.height <= 104 && band.height >= height * .11);
+      assert.ok(band.y + band.height <= (await page.locator('#frameClock').boundingBox()).y + .5);
+      assert.equal(await lights.evaluate(el => getComputedStyle(el).pointerEvents), 'none');
+    }
+    const twinkles = await lights.locator('.frame-bulb-twinkle').evaluateAll(bulbs => bulbs.map(bulb => {
+      const [animation] = bulb.getAnimations();
+      const {duration,delay} = animation.effect.getTiming();
+      animation.pause();
+      const opacity = [0,.25,.5,.75].map(phase => {
+        animation.currentTime = delay + (100 + phase) * duration;
+        return Number(getComputedStyle(bulb).opacity);
+      });
+      animation.play();
+      return {duration,delay,lowest:Math.min(...opacity),highest:Math.max(...opacity)};
+    }));
+    assert.ok(new Set(twinkles.map(light => light.duration)).size > 1);
+    assert.ok(new Set(twinkles.map(light => light.delay)).size > 1);
+    assert.ok(twinkles.every(light => light.lowest > 0 && light.highest - light.lowest > .5),'Every glow visibly brightens and fades');
+    await page.emulateMedia({reducedMotion:'reduce'});
+    assert.equal(await lights.evaluate(el => el.getAnimations({subtree:true}).length),0,'Reduced motion keeps the strand steady');
+    assert.equal(await lights.isVisible(),true);
+
+    await page.setViewportSize({width:1280,height:800});
+    const originalStrand = await lights.elementHandle();
+    async function assertStrandIn(hostSelector) {
+      await page.waitForFunction(([strand, selector]) =>
+        strand.parentElement === document.querySelector(selector), [originalStrand, hostSelector]);
+      assert.equal(await lights.count(), 1);
+      const band = await lights.boundingBox();
+      assert.ok(band && band.x === 0 && band.y === 0 && band.width === 1280, hostSelector);
+    }
+    const workspace = page.locator('#workspaceRoot');
+    await assertStrandIn('body');
+    await apps();
+    await assertStrandIn('#frameAppsDialog[open]');
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await page.locator('#frameAppsDialog [data-app="spotify"]').click();
+    await workspace.waitFor();
+    await assertStrandIn('body');
+    assert.equal(await page.locator('#appContainer').isVisible(), false);
+
+    const player = await page.locator('.ws-spotify').elementHandle();
+    async function expectSong(title, artist, art, progress, duration) {
+      music = {...music, is_playing:true, track_name:title, artist_name:artist,
+        album_art_url:art, progress_ms:progress, duration_ms:duration};
+      const time = ms => Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2, '0');
+      await page.waitForFunction(([root, title, artist, art, elapsed, length]) =>
+        root.isConnected && root.querySelector('.title-text')?.textContent === title &&
+        root.querySelector('.artist-text')?.textContent === artist &&
+        root.querySelector('#fsSpotArtImg')?.getAttribute('src') === art &&
+        root.querySelector('#fs-spotify-time-current')?.textContent === elapsed &&
+        root.querySelector('#fs-spotify-time-duration')?.textContent === length,
+        [player, title, artist, art, time(progress), time(duration)]);
+    }
+    await expectSong('First track', 'First artist', photoSet[0].url, 179000, 180000);
+    let holdAnalysis;
+    const artistAnalysis = new Promise(resolve => { holdAnalysis = resolve; });
+    await page.route('**/fixture-delayed-artist.svg', route => {
+      if (route.request().resourceType() === 'fetch') { holdAnalysis(route); return; }
+      return route.continue();
+    });
+    music.artist_image_url = '/fixture-delayed-artist.svg';
+    await expectSong('Next track', 'Next artist', photoSet[1].url, 1000, 240000);
+    await page.waitForFunction(root => root.querySelector('.spotify-bg-layer.is-active')
+      ?.style.backgroundImage.includes('fixture-delayed-artist.svg'), player);
+    await (await artistAnalysis).abort();
+
+    await workspace.focus();
+    await page.keyboard.press('Enter');
+    await page.locator('[data-workspace="split"]').click();
+    await assertStrandIn('dialog.workspace-picker[open]');
+    await page.locator('[data-choose-app="clock"]').click();
+    await page.locator('#workspaceRoot.is-split .workspace-pane #dashboardView').waitFor();
+    await assertStrandIn('body');
+    await expectSong('Next track', 'Next artist', photoSet[1].url, 239000, 240000);
+    const seek = page.locator('.ws-spotify .ws-seek');
+    await seek.dispatchEvent('pointerdown');
+    await seek.dispatchEvent('pointerup');
+    await expectSong('Same album, next song', 'Next artist', photoSet[1].url, 1000, 200000);
+    await player.dispose();
+
+    await workspace.focus();
+    await page.keyboard.press('Enter');
+    await page.locator('[data-workspace="settings"]').click();
+    await page.locator('#settingsOverlayView.is-visible').waitFor();
+    await assertStrandIn('body');
+    await page.locator('#btnCloseSettings').click();
+    assert.equal(await lights.evaluate(el =>
+      Number(getComputedStyle(el).zIndex) > Number(getComputedStyle(document.getElementById('castOverlay')).zIndex)), true);
+
+    phoneState.sleep_focus = true;
+    await page.locator('#displayOffOverlay.is-off').waitFor();
+    assert.equal(await lights.isVisible(), false);
+    phoneState.sleep_focus = false;
+    await lights.waitFor();
+    await assertStrandIn('body');
+    await originalStrand.dispose();
 
     assert.equal(errors.length,0,errors.join('\n'));
     console.log(`Browser scenarios passed. Screenshots: ${output}`);

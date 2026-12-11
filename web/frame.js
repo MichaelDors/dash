@@ -201,8 +201,7 @@
     if (!collection.photos.length) return;
     // An open overlay can pause immediately; wait for phone state before resuming.
     if (!phone && !overlayOpen) return;
-    const suspended = Boolean(cropEdit) || overlayOpen || phone?.is_home === false || phone?.sleep_focus === true
-      || String(phone?.focus_mode || '').trim().toLowerCase() === 'sleep';
+    const suspended = Boolean(cropEdit) || overlayOpen || bridge.isDisplaySuspended(phone);
     const valid = manualRotation?.batch === rotationBatchKey()
       && Number.isInteger(manualRotation.index) && manualRotation.index >= 0
       && Number.isFinite(manualRotation.startedAt);

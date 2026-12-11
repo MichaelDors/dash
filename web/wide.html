@@ -295,8 +295,8 @@ Request Body: {"path": "dashvars:set", "args": {"sleep_focus": true}}</code>
             </div>
 
             <div class="guide-step-card">
-              <h4>2. Wake Up Automation (Restores normal motion wake)</h4>
-              <p class="guide-desc">In iOS Shortcuts &rarr; <em>When Waking Up / Sleep Focus turns Off</em>.</p>
+              <h4>2. Wake Up Automation</h4>
+              <p class="guide-desc">In iOS Shortcuts &rarr; <em>When Waking Up / Sleep Focus turns Off</em>. If Sleep Focus ends before 8 AM, Dash waits until 8 AM local time to wake. Tap the sleeping dashboard to wake it earlier.</p>
               <div class="code-box">
                 <span class="code-title">Action: Get Contents of URL (POST)</span>
                 <code>Request Body: {"path": "dashvars:set", "args": {"sleep_focus": false}}</code>
@@ -412,7 +412,7 @@ export const set = mutation({
               <i class="fa-solid fa-person-walking"></i>
               <h3>Motion & Sleep Config</h3>
             </div>
-            <p class="settings-card-desc">Physical OLED motion dimming and sleep timeouts. The web frame stays on while you are home with Sleep Focus off.</p>
+            <p class="settings-card-desc">Physical OLED motion dimming and sleep timeouts. When Sleep Focus ends early, Dash waits until 8 AM to wake automatically.</p>
             <div class="settings-metrics-list">
               <div class="metric-row">
                 <span class="metric-label">Sensor Function:</span>
@@ -467,7 +467,9 @@ export const set = mutation({
     </div>
   </div>
     <!-- Privacy cover for Away / Sleep Focus; independent of OLED motion sleep. -->
-    <div id="displayOffOverlay" class="display-off-overlay hidden" aria-hidden="true"></div>
+    <div id="displayOffOverlay" class="display-off-overlay is-off">
+      <button id="wakeDisplay" type="button" aria-label="Wake dashboard" hidden></button>
+    </div>
 
     <script src="/value-motion.js" defer></script>
     <script src="/frame.js" defer></script>
