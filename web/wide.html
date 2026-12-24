@@ -237,6 +237,8 @@
             <form id="cfgSpotifyForm" class="settings-form-col">
               <input type="text" id="cfgSpotifyClientId" placeholder="Spotify Client ID" class="settings-input" />
               <input type="password" id="cfgSpotifyClientSecret" placeholder="Spotify Client Secret" class="settings-input" />
+              <input type="text" id="cfgSpotifyRedirectUri" placeholder="Redirect URI (optional)" class="settings-input" />
+              <small>Match the registered redirect URI exactly. Leave both credentials blank to reuse saved values.</small>
               <button type="submit" class="touch-btn btn-primary"><i class="fa-brands fa-spotify"></i> Connect Spotify</button>
             </form>
           </div>
@@ -478,6 +480,7 @@ export const set = mutation({
     <script src="/workspace-music.js" defer></script>
     <script src="/workspace-apps.js" defer></script>
     <script src="/workspace.js" defer></script>
+    <script src="/spotify-connect.js" defer></script>
     <script src="/wide.js?v=2.0.3" defer></script>
   <section id="castOverlay" hidden aria-label="Shared screen">
     <video id="castVideo" autoplay muted playsinline></video>

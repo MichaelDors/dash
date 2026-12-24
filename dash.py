@@ -51,6 +51,7 @@ REPO_FILES = [
     "web/wide.html",
     "web/wide.css",
     "web/wide.js",
+    "web/spotify-connect.js",
     "web/value-motion.js",
     "web/workspace-state.js",
     "web/workspace-apps.js",

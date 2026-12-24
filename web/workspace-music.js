@@ -6,6 +6,10 @@
     root.className = 'workspace-app ws-spotify app-overlay-view spotify-active is-visible';
     root.setAttribute('aria-label', 'Music');
     root.innerHTML = '<button type="button" class="ws-reveal" aria-label="Show music controls"></button><header class="overlay-header workspace-layout-header" aria-hidden="true" inert></header><div class="workspace-music-content overlay-content"></div>';
+    const warning = document.createElement('div');
+    warning.setAttribute('role', 'status');
+    warning.style.cssText = 'position:absolute;bottom:8px;left:5%;right:5%;z-index:5;text-align:center;background:#111d;color:white;border-radius:8px;pointer-events:none';
+    root.append(warning);
     const content = root.querySelector('.workspace-music-content');
     const get = id => root.querySelector(`[id="${id}"]`);
     const abort = new AbortController();
@@ -683,13 +687,16 @@
     function update(data, now) {
       latest = data.apps?.spotify || data.widgets?.spotify || {}; updatedAt = now;
       const connection = latest.connection_state;
-      const nextMode = !latest.authenticated || ['not_authenticated','not_configured'].includes(connection) ? 'connect' : !latest.track_name || connection === 'idle' ? 'idle' : 'track';
+      const issue = window.spotifyMessage?.(connection);
+      warning.hidden = !issue || !latest.track_name || !latest.authenticated;
+      if (!warning.hidden && warning.textContent !== issue) warning.textContent = issue;
+      const nextMode = issue && (!latest.track_name || !latest.authenticated) ? 'issue' : !latest.authenticated || ['not_authenticated','not_configured'].includes(connection) ? 'connect' : !latest.track_name || connection === 'idle' ? 'idle' : 'track';
       if (mode !== nextMode) {
         mode = nextMode;
         scrubbing = false;
         if (mode === 'track') showTrack();
         else {
-          content.innerHTML = mode === 'connect' ? `<div id="fsSpotifyNotConnected" style="display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; height:100%; gap:1.5rem;">
+          content.innerHTML = mode === 'connect' || mode === 'issue' ? `<div id="fsSpotifyNotConnected" style="display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; height:100%; gap:1.5rem;">
             <i class="fa-brands fa-spotify" style="font-size:5rem; color:#1db954;"></i>
             <div>
               <h1 style="font-size:2rem; font-weight:700; margin-bottom:0.5rem;">Spotify Not Connected</h1>
@@ -709,6 +716,10 @@
           </div>`;
           const button = content.querySelector('button'); if (button) on(button, 'click', context.openSettings);
         }
+      }
+      if (mode === 'issue') {
+        text(content.querySelector('h1'), 'Spotify');
+        text(content.querySelector('p'), issue);
       }
       if (mode !== 'track') {
         updateSpotifyAccentColor(null);

@@ -25,12 +25,10 @@
   const elCfgMotionState = document.getElementById("cfgMotionState");
   const elCfgIpAddress = document.getElementById("cfgIpAddress");
   const elCfgSoftwareVersion = document.getElementById("cfgSoftwareVersion");
-  const elCfgSpotifyStatus = document.getElementById("cfgSpotifyStatus");
   const elBtnSimulateMotion = document.getElementById("btnSimulateMotion");
   const elBtnUpdateSoftware = document.getElementById("btnUpdateSoftware");
   const elBtnRestartDevice = document.getElementById("btnRestartDevice");
   const elBtnShutdownDevice = document.getElementById("btnShutdownDevice");
-  const elCfgSpotifyForm = document.getElementById("cfgSpotifyForm");
   const elCfgWeatherForm = document.getElementById("cfgWeatherForm");
 
   // Connection state management
@@ -333,29 +331,6 @@
         }
       });
     });
-
-    if (elCfgSpotifyForm) {
-      elCfgSpotifyForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const cid = document.getElementById("cfgSpotifyClientId").value.trim();
-        const csec = document.getElementById("cfgSpotifyClientSecret").value.trim();
-        const ruri = document.getElementById("cfgSpotifyRedirectUri").value.trim();
-        if (!cid || !csec) return;
-        try {
-          const res = await fetch("/api/spotify/config", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ client_id: cid, client_secret: csec, redirect_uri: ruri })
-          });
-          const data = await res.json();
-          if (data.auth_url) {
-            window.location.href = data.auth_url;
-          }
-        } catch (err) {
-          alert("Failed to connect Spotify: " + err);
-        }
-      });
-    }
 
     if (elCfgWeatherForm) {
       elCfgWeatherForm.addEventListener("submit", async (e) => {
@@ -786,20 +761,7 @@
     const elOledIdleTime = document.getElementById("cfgOledIdleTime");
     if (elOledIdleTime && data.motion) elOledIdleTime.textContent = data.motion.idle || '00:00';
 
-    if (elCfgSpotifyStatus && data.spotify_status) {
-      const auth = data.spotify_status.authenticated;
-      const conf = data.spotify_status.configured;
-      if (auth) {
-        elCfgSpotifyStatus.textContent = "Status: Authenticated & Connected!";
-        elCfgSpotifyStatus.style.color = "var(--accent-green)";
-      } else if (conf) {
-        elCfgSpotifyStatus.textContent = "Status: Configured. Click Connect Spotify to authenticate.";
-        elCfgSpotifyStatus.style.color = "var(--accent-amber)";
-      } else {
-        elCfgSpotifyStatus.textContent = "Status: Not configured. Enter Client ID & Secret below.";
-        elCfgSpotifyStatus.style.color = "var(--text-muted)";
-      }
-    }
+    if (data.spotify_status) window.updateSpotifySettings?.(data.spotify_status);
 
     const elCfgWifiStatus = document.getElementById("cfgWifiStatus");
     const elCfgWifiSSID = document.getElementById("cfgWifiSSID");

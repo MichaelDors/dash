@@ -46,3 +46,5 @@ test_server_routes.py
 test_server_routes.py
 test_server_routes.py
 *.md
+/spotify_tokens.json
+/spotify_tokens.tmp

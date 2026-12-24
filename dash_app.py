@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import secrets
 
 import signal
 import socket
@@ -71,7 +72,7 @@ def _ensure_sports_assets() -> None:
     if not repo:
         return
     for filename in ("screen_cast.py", "web/cast.js", "web/cast.css", "sports.py", "web/sports-wide.js", "web/sports-wide.css",
-                     "web/value-motion.js", "web/workspace-state.js", "web/workspace-apps.js", "web/workspace-music.js", "web/workspace.js", "web/workspace.css"):
+                     "web/spotify-connect.js", "web/value-motion.js", "web/workspace-state.js", "web/workspace-apps.js", "web/workspace-music.js", "web/workspace.js", "web/workspace.css"):
         if not (root / filename).is_file():
             ok, _error = dash_launcher.sync_file(repo, branch, filename)
             if not ok:
@@ -1888,7 +1889,11 @@ class SpotifyClient:
         self.redirect_uri: Optional[str] = None
         self.access_token: Optional[str] = None
         self.expires_at: float = 0.0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self.pending = self.blocked = self.problem = None
+        self.verified = False
+        self.rotation_unsaved = False
+        self.retry_at = self.failures = 0
         self.load_config()
 
     def load_config(self) -> None:
@@ -1901,167 +1906,215 @@ class SpotifyClient:
                 self.client_secret = data.get("client_secret")
                 self.refresh_token = data.get("refresh_token")
                 self.redirect_uri = data.get("redirect_uri")
-            except Exception as e:
-                print(f"Error loading spotify config: {e}")
+                if data.get("blocked") in ("reauthorize", "invalid_client"):
+                    self.blocked = data["blocked"]
+            except Exception:
+                print("Could not read Spotify configuration")
 
-    def save_config(self, client_id: str, client_secret: str, refresh_token: Optional[str] = None, redirect_uri: Optional[str] = None) -> None:
+    def save_config(self, client_id, client_secret, refresh_token=None, redirect_uri=None, *, blocked=None):
         with self._lock:
-            self.client_id = client_id
-            self.client_secret = client_secret
-            if refresh_token is not None:
-                self.refresh_token = refresh_token
-            if redirect_uri is not None:
-                self.redirect_uri = redirect_uri
-            data = {
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "refresh_token": self.refresh_token,
-                "redirect_uri": self.redirect_uri,
-            }
-            tmp_path = self.token_file.with_suffix('.tmp')
-            tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            tmp_path.replace(self.token_file)
+            if client_id == self.client_id and refresh_token is None:
+                refresh_token = self.refresh_token
+            data = dict(client_id=client_id, client_secret=client_secret,
+                        refresh_token=refresh_token, redirect_uri=redirect_uri or self.redirect_uri,
+                        blocked=blocked)
+            tmp = self.token_file.with_suffix(".tmp")
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(data, f)
+            tmp.replace(self.token_file)
+            self.client_id, self.client_secret = client_id, client_secret
+            self.refresh_token, self.redirect_uri = refresh_token, data["redirect_uri"]
+            self.blocked = blocked
+            self.rotation_unsaved = False
+            self.access_token = None
+            self.verified = False
 
-    def is_configured(self) -> bool:
+    def is_configured(self):
         return bool(self.client_id and self.client_secret)
 
-    def is_authenticated(self) -> bool:
-        return bool(self.is_configured() and self.refresh_token)
+    def is_authenticated(self):
+        return self.verified and not self.blocked
 
-    def get_auth_url(self, redirect_uri: str) -> str:
-        if not self.client_id:
-            return ""
-        scopes = "user-read-playback-state user-modify-playback-state user-read-currently-playing"
-        params = {
-            "client_id": self.client_id,
-            "response_type": "code",
-            "redirect_uri": redirect_uri,
-            "scope": scopes,
-            "show_dialog": "true"
-        }
-        return "https://accounts.spotify.com/authorize?" + urlencode(params)
+    def can_poll(self):
+        return (self.is_configured() and bool(self.refresh_token) and not self.blocked
+                and time.time() >= self.retry_at)
 
-    def exchange_code(self, code: str, redirect_uri: str) -> bool:
+    def status(self):
+        state = self.blocked or self.problem
+        if not state:
+            state = "connected" if self.is_authenticated() else (
+                "checking" if self.can_poll() else "not_connected")
+        return dict(configured=self.is_configured(), authenticated=self.is_authenticated(),
+                    state=state, redirect_uri=self.redirect_uri or "",
+                    retry_after=max(0, int(self.retry_at - time.time() + 0.99)))
+
+    def begin_auth(self, cid, secret, uri, wide):
+        if not all(isinstance(field, str) for field in (cid or "", secret or "", uri)):
+            raise ValueError("Invalid Spotify settings.")
+        if not cid and not secret:
+            cid, secret = self.client_id, self.client_secret
+        if not cid or not secret:
+            raise ValueError("Enter both Client ID and Client Secret.")
+        state = secrets.token_urlsafe(32)
         with self._lock:
-            if not self.client_id or not self.client_secret:
-                return False
-            client_id = self.client_id
-            client_secret = self.client_secret
+            self.pending = (state, time.time() + 600, cid, secret, uri, wide)
+        return "https://accounts.spotify.com/authorize?" + urlencode(dict(
+            client_id=cid, response_type="code", redirect_uri=uri, state=state,
+            scope="user-read-playback-state user-modify-playback-state user-read-currently-playing",
+            show_dialog="true"))
 
-        auth_str = f"{client_id}:{client_secret}"
-        b64_auth = base64.b64encode(auth_str.encode()).decode()
-        headers = {
-            "Authorization": f"Basic {b64_auth}",
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
-        data = urlencode({
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": redirect_uri,
-        }).encode()
-        
-        req = Request("https://accounts.spotify.com/api/token", data=data, headers=headers, method="POST")
-        try:
-            with urlopen(req, timeout=10) as resp:
-                resp_data = json.loads(resp.read().decode())
-                refresh_token = resp_data.get("refresh_token")
-                if refresh_token:
-                    self.save_config(client_id, client_secret, refresh_token)
-                    return True
-        except Exception as e:
-            print(f"Failed to exchange Spotify code: {e}")
-        return False
-
-    def _get_access_token(self) -> Optional[str]:
+    def exchange_code(self, state, code, cancelled):
         with self._lock:
-            if not self.is_authenticated():
-                return None
-            if self.access_token and time.time() < self.expires_at:
-                return self.access_token
-            
-            client_id = self.client_id
-            client_secret = self.client_secret
-            refresh_token = self.refresh_token
-                
-        auth_str = f"{client_id}:{client_secret}"
-        b64_auth = base64.b64encode(auth_str.encode()).decode()
-        headers = {
-            "Authorization": f"Basic {b64_auth}",
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
-        data = urlencode({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        }).encode()
-        
-        req = Request("https://accounts.spotify.com/api/token", data=data, headers=headers, method="POST")
+            if not self.pending or self.pending[0] != state:
+                return "/", "expired"
+            _, deadline, cid, secret, uri, wide = self.pending
+            self.pending = None
+            home = "/wide.html" if wide else "/"
+            if time.time() > deadline:
+                return home, "expired"
+            if not code:
+                return home, "cancelled" if cancelled else "failed"
+            result = self._token(cid, secret, dict(grant_type="authorization_code",
+                                                   code=code, redirect_uri=uri))
+            return home, result
+
+    def _backoff(self, problem, seconds=0):
+        self.failures = min(7, self.failures + 1)
+        self.problem = problem
+        self.retry_at = time.time() + max(seconds, min(300, 5 * 2 ** (self.failures - 1)))
+
+    def _healthy(self):
+        self.problem = None
+        self.retry_at = self.failures = 0
+
+    @staticmethod
+    def _error(exc):
         try:
-            with urlopen(req, timeout=5) as resp:
-                resp_data = json.loads(resp.read().decode())
-                with self._lock:
-                    self.access_token = resp_data.get("access_token")
-                    expires_in = resp_data.get("expires_in", 3600)
-                    self.expires_at = time.time() + expires_in - 60
-                    new_refresh = resp_data.get("refresh_token")
-                    if new_refresh:
-                        self.refresh_token = new_refresh
-                        config_data = {
-                            "client_id": self.client_id,
-                            "client_secret": self.client_secret,
-                            "refresh_token": self.refresh_token,
-                            "redirect_uri": self.redirect_uri,
-                        }
-                        tmp_path = self.token_file.with_suffix('.tmp')
-                        tmp_path.write_text(json.dumps(config_data, indent=2), encoding="utf-8")
-                        tmp_path.replace(self.token_file)
-                return self.access_token
-        except Exception as e:
-            print(f"Spotify token refresh failed: {e}")
+            error = json.loads(exc.read()).get("error")
+            return error.get("reason") if isinstance(error, dict) else error
+        except Exception:
             return None
 
-    def _api_request(self, method: str, endpoint: str, params: Optional[Dict] = None, json_body: Optional[Dict] = None) -> Any:
-        token = self._get_access_token()
-        if not token:
-            return None
-        
-        url = f"https://api.spotify.com/v1{endpoint}"
-        if params:
-            url += "?" + urlencode(params)
-            
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-        }
-        
-        data = None
-        if json_body is not None:
-            data = json.dumps(json_body).encode()
-            headers["Content-Type"] = "application/json"
-        elif method in ("POST", "PUT"):
-            headers["Content-Length"] = "0"
-            data = b""
-            
-        req = Request(url, data=data, headers=headers, method=method)
+    def _limited(self, exc, reason):
         try:
-            with urlopen(req, timeout=5) as resp:
-                if resp.status in (202, 204):
-                    return {}
-                body = resp.read().decode('utf-8').strip()
-                if not body:
-                    return {}
+            seconds = int((exc.headers or {}).get("Retry-After", 0))
+        except (ValueError, TypeError):
+            seconds = 0
+        if reason == "QUOTA_EXCEEDED":
+            self._backoff("quota", seconds or 86400)
+        else:
+            self._backoff("rate_limit", seconds)
+        return self.problem
+
+    def _token(self, cid, secret, fields):
+        refreshing = fields["grant_type"] == "refresh_token"
+        basic = base64.b64encode(f"{cid}:{secret}".encode()).decode()
+        req = Request("https://accounts.spotify.com/api/token", data=urlencode(fields).encode(),
+                      headers={"Authorization": "Basic " + basic,
+                               "Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with urlopen(req, timeout=8) as resp:
+                data = json.load(resp)
+            access = data.get("access_token")
+            refresh = data.get("refresh_token") or (self.refresh_token if refreshing else None)
+            ttl = int(data.get("expires_in", 3600))
+            if not all(isinstance(value, str) and value.strip() for value in (access, refresh)) or ttl <= 0:
+                raise ValueError()
+        except HTTPError as exc:
+            with exc:
+                reason = self._error(exc)
+            if exc.code == 429:
+                return self._limited(exc, reason)
+            if reason in ("invalid_grant", "invalid_client"):
+                if not refreshing:
+                    return "expired" if reason == "invalid_grant" else "invalid_client"
+                problem = "reauthorize" if reason == "invalid_grant" else "invalid_client"
                 try:
-                    return json.loads(body)
-                except Exception as e:
-                    print(f"Spotify API JSON decode error: {e} for body: '{body}'")
-                    return {}
-        except HTTPError as e:
-            if e.code in (202, 204):
-                return {}
-            print(f"Spotify API HTTP Error: {e.code} for {url}")
+                    self.save_config(cid, secret, blocked=problem)
+                except OSError:
+                    self.blocked = problem
+                return problem
+            problem = "temporary" if exc.code >= 500 else "failed"
+        except (URLError, OSError):
+            problem = "network"
+        except Exception:
+            problem = "temporary"
+        else:
+            if not refreshing or refresh != self.refresh_token or self.rotation_unsaved:
+                try:
+                    self.save_config(cid, secret, refresh, fields.get("redirect_uri"))
+                except OSError:
+                    if refreshing:
+                        # Rotation may already have invalidated the old refresh token.
+                        self.rotation_unsaved = True
+                        self.refresh_token = refresh
+                        self._backoff("storage")
+                    return "storage"
+            self.access_token = access
+            self.expires_at = time.time() + ttl - min(60, ttl / 2)
+            self.verified = True
+            if not refreshing and self.problem not in ("quota", "rate_limit"):
+                self._healthy()
+            return "success"
+        if refreshing:
+            self._backoff(problem)
+        return problem
+
+    def _get_access_token(self):
+        if not self.can_poll():
             return None
-        except Exception as e:
-            print(f"Spotify API Error: {e} for {url}")
-            return None
+        if not self.access_token or time.time() >= self.expires_at:
+            if self._token(self.client_id, self.client_secret, dict(
+                    grant_type="refresh_token", refresh_token=self.refresh_token)) != "success":
+                return None
+        return self.access_token
+
+    def _api_request(self, method, endpoint, params=None, json_body=None):
+        # Serialize refresh, rotation, and retries across playback and control threads.
+        with self._lock:
+            url = "https://api.spotify.com/v1" + endpoint
+            if params:
+                url += "?" + urlencode(params)
+            for attempt in range(2):
+                token = self._get_access_token()
+                if not token:
+                    return None
+                headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+                body = None if method == "GET" else b""
+                if json_body is not None:
+                    headers["Content-Type"] = "application/json"
+                    body = json.dumps(json_body).encode()
+                req = Request(url, data=body, headers=headers, method=method)
+                try:
+                    with urlopen(req, timeout=5) as resp:
+                        result = {} if method != "GET" or resp.status == 204 else json.load(resp)
+                    if method == "GET" and (not isinstance(result, dict) or (
+                            endpoint.endswith("/currently-playing") and resp.status != 204
+                            and "item" not in result)):
+                        raise ValueError()
+                    if endpoint.endswith("/currently-playing"):
+                        self._healthy()
+                    return result
+                except HTTPError as exc:
+                    with exc:
+                        reason = self._error(exc) if exc.code == 429 else None
+                    if exc.code == 401:
+                        self.access_token = None
+                        if not attempt:
+                            continue
+                        self._backoff("unauthorized", 60)
+                    elif exc.code == 429:
+                        self._limited(exc, reason)
+                    elif endpoint.startswith("/artists/") and exc.code in (403, 404):
+                        # Cache unavailable optional artwork without stalling playback.
+                        return {}
+                    elif exc.code >= 500 or method == "GET":
+                        self._backoff("forbidden" if exc.code == 403 else "temporary")
+                except (URLError, OSError):
+                    self._backoff("network")
+                except Exception:
+                    self._backoff("temporary")
+                return None
 
     def get_artist(self, artist_id: str) -> Optional[Dict]:
         return self._api_request("GET", f"/artists/{artist_id}")
@@ -2178,12 +2231,7 @@ class SpotifyApp(App):
                         self.progress_ms = 0
                         self.is_playing = False
 
-                elif can_apply_playback_state:
-                    self.is_playing = False
-                    self.progress_ms = 0
-                    self.track_name = ""
-                    self.artist_name = ""
-
+                # None is an unavailable sample. Only a successful empty response stops playback.
                 if not previous_playing and self.is_playing:
                     self._playback_started_event = True
                 if previous_playing and not self.is_playing:
@@ -2195,7 +2243,7 @@ class SpotifyApp(App):
         threading.Thread(target=fetch, daemon=True).start()
 
     def update(self, now: float, dt: float, *, poll_interval: float = SPOTIFY_ACTIVE_POLL_SECONDS) -> None:
-        if not self.client.is_authenticated():
+        if not self.client.can_poll():
             return
 
         if self._scrub_target is not None:
@@ -2284,10 +2332,13 @@ class SpotifyApp(App):
 
     def to_payload(self) -> Dict[str, Any]:
         progress_ms = self._scrub_target if self._scrub_target is not None else self.progress_ms
-        if not self.client.is_configured():
+        problem = getattr(self.client, "blocked", None) or getattr(self.client, "problem", None)
+        if problem:
+            conn_state = problem
+        elif not self.client.is_configured():
             conn_state = "not_configured"
         elif not self.client.is_authenticated():
-            conn_state = "not_authenticated"
+            conn_state = "checking" if self.client.can_poll() else "not_authenticated"
         elif not self.track_name:
             conn_state = "idle"
         else:
@@ -2722,10 +2773,7 @@ class DashboardController:
             elif motion["display_dimmed"]:
                 display_mode = "dim"
 
-            spotify_status = {
-                "configured": self.spotify_client.is_configured(),
-                "authenticated": self.spotify_client.is_authenticated()
-            }
+            spotify_status = self.spotify_client.status()
 
             version_str = "1.7.0"
             try:
@@ -3996,27 +4044,19 @@ class DashRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/spotify/status":
-            client = self.controller.spotify_client
-            self._send_json({
-                "configured": client.is_configured(),
-                "authenticated": client.is_authenticated()
-            })
+            self._send_json(self.controller.spotify_client.status())
             return
 
         if path == "/api/spotify/callback":
             from urllib.parse import parse_qs
             query = parse_qs(parsed.query)
-            code = query.get("code", [""])[0]
-            if code:
-                client = self.controller.spotify_client
-                redirect_uri = client.redirect_uri
-                if not redirect_uri:
-                    host = self.headers.get("Host", "localhost:8080")
-                    scheme = self.headers.get("X-Forwarded-Proto", "http")
-                    redirect_uri = f"{scheme}://{host}/api/spotify/callback"
-                client.exchange_code(code, redirect_uri)
+            home, result = self.controller.spotify_client.exchange_code(
+                query.get("state", [""])[0], query.get("code", [""])[0],
+                query.get("error") == ["access_denied"])
             self.send_response(HTTPStatus.FOUND)
-            self.send_header("Location", "/")
+            self.send_header("Location", home + "?spotify=" + result)
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
 
@@ -4270,27 +4310,25 @@ class DashRequestHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/spotify/config":
+            origin = self.headers.get("Origin")
+            if origin and urlparse(origin).netloc != self.headers.get("X-Forwarded-Host", self.headers.get("Host")):
+                self._send_json({"error": "Invalid origin"}, status=HTTPStatus.FORBIDDEN)
+                return
             body = self._read_json_body()
             if body is None:
                 self._send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            client_id = body.get("client_id")
-            client_secret = body.get("client_secret")
-            override_uri = body.get("redirect_uri")
-            if not client_id or not client_secret:
-                self._send_json({"error": "Missing client_id or client_secret"}, status=HTTPStatus.BAD_REQUEST)
+            client = self.controller.spotify_client
+            host = self.headers.get("Host", "localhost:8080")
+            scheme = self.headers.get("X-Forwarded-Proto", "http")
+            uri = body.get("redirect_uri") or client.redirect_uri or f"{scheme}://{host}/api/spotify/callback"
+            try:
+                url = client.begin_auth(body.get("client_id"), body.get("client_secret"),
+                                        uri, body.get("wide") is True)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
-            
-            if override_uri:
-                redirect_uri = override_uri
-            else:
-                host = self.headers.get("Host", "localhost:8080")
-                scheme = self.headers.get("X-Forwarded-Proto", "http")
-                redirect_uri = f"{scheme}://{host}/api/spotify/callback"
-                
-            self.controller.spotify_client.save_config(client_id, client_secret, redirect_uri=redirect_uri)
-            auth_url = self.controller.spotify_client.get_auth_url(redirect_uri)
-            self._send_json({"auth_url": auth_url})
+            self._send_json({"auth_url": url})
             return
 
         if parsed.path == "/api/wide/config":
@@ -4336,6 +4374,8 @@ class DashRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, format_string: str, *args: Any) -> None:
+        if "/api/spotify/" in getattr(self, "path", ""):
+            return
         print(f"[HTTP] {self.address_string()} - {format_string % args}")
 
     def _dispatch_action(self, action: str) -> bool:

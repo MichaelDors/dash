@@ -468,7 +468,7 @@ function renderSpotify(app, exitState) {
   const trackName = app.track_name || "Waiting for track...";
   const artistName = app.artist_name || "";
   const isPlaying = app.is_playing ? "Playing \u25B6" : "Paused \u23F8";
-  const auth = app.authenticated ? "" : "<p style='color:red; font-size: 0.8rem; margin: 0;'>Connect in web UI</p>";
+  const auth = window.spotifyMessage?.(app.connection_state) || (app.authenticated ? "" : "<p style='color:red; font-size: 0.8rem; margin: 0;'>Connect in web UI</p>");
   
   const progressText = app.progress_text || formatDuration(app.progress_ms);
   const durationText = app.duration_text || formatDuration(app.duration_ms);
@@ -1067,64 +1067,3 @@ if (sportsForm) {
 loadSportsConfig();
 fetchState();
 pollHandle = window.setInterval(fetchState, POLL_MS);
-
-// --- Spotify Settings ---
-async function checkSpotifyStatus() {
-  const statusEl = document.getElementById("spotifyStatus");
-  const formEl = document.getElementById("spotifyForm");
-  if (!statusEl || !formEl) return;
-
-  try {
-    const res = await fetch("/api/spotify/status");
-    if (res.ok) {
-      const data = await res.json();
-      if (data.authenticated) {
-        statusEl.textContent = "Connected \u2714";
-        statusEl.style.color = "var(--accent-color)";
-        formEl.style.display = "none";
-      } else {
-        statusEl.textContent = "Not connected. Please provide Client ID and Secret.";
-        statusEl.style.color = "var(--text-muted)";
-        formEl.style.display = "flex";
-      }
-    }
-  } catch (e) {
-    console.error("Spotify status error:", e);
-  }
-}
-
-const spotifyForm = document.getElementById("spotifyForm");
-if (spotifyForm) {
-  spotifyForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const clientId = document.getElementById("spotifyClientId").value.trim();
-    const clientSecret = document.getElementById("spotifyClientSecret").value.trim();
-    const redirectUri = document.getElementById("spotifyRedirectUri") ? document.getElementById("spotifyRedirectUri").value.trim() : "";
-    const statusEl = document.getElementById("spotifyStatus");
-    
-    statusEl.textContent = "Connecting...";
-    try {
-      const payload = { client_id: clientId, client_secret: clientSecret };
-      if (redirectUri) payload.redirect_uri = redirectUri;
-      
-      const res = await fetch("/api/spotify/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.auth_url) {
-          window.location.href = data.auth_url;
-        }
-      } else {
-        const err = await res.json();
-        statusEl.textContent = "Error: " + (err.error || "Failed");
-      }
-    } catch (err) {
-      statusEl.textContent = "Error: " + err.message;
-    }
-  });
-}
-
-checkSpotifyStatus();
